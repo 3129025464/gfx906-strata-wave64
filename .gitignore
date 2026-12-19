@@ -14,3 +14,7 @@
 *.so*
 .env*
 __pycache__/
+.vs/
+.vscode/
+*.suo
+*.user
