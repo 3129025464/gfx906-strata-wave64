@@ -1,0 +1,34 @@
+diff --git a/engine/src/core/device_main.cpp b/engine/src/core/device_main.cpp
+--- a/engine/src/core/device_main.cpp
++++ b/engine/src/core/device_main.cpp
+@@ -9,6 +9,9 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <string>
++#if defined(STRATA_VEGA20_HIP)
++#include <hip/hip_runtime_api.h>
++#endif
+ #if defined(STRATA_USE_HIP) && defined(_WIN32)
+ #ifndef NOMINMAX
+ #define NOMINMAX
+@@ -69,8 +72,20 @@
+         const strata::core::DeviceInfo d = strata::core::device_info(0);
+         std::printf("device %d: %s\n", d.ordinal, d.name.c_str());
+ #if defined(STRATA_USE_HIP)
++#if defined(STRATA_VEGA20_HIP)
++        // Query the same physical width reported by --list-devices, not a logical shuffle width.
++        int wave = 0;
++        const auto err = hipDeviceGetAttribute(&wave, hipDeviceAttributeWarpSize, d.ordinal);
++        if (err != hipSuccess || wave <= 0) {
++            std::fprintf(stderr, "Cannot determine HIP wavefront size: %s\n", hipGetErrorString(err));
++            return 1;
++        }
++        std::printf("  HIP arch            %s wave%d (compiled for %s)\n", d.arch.c_str(), wave,
++                    strata::core::compiled_gpu_archs());
++#else
+         std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
+                     strata::core::compiled_gpu_archs());
++#endif
+ #else
+         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
+ #endif

@@ -1,0 +1,57 @@
+diff --git a/engine/src/kernels/cuda/native_router.cu b/engine/src/kernels/cuda/native_router.cu
+--- a/engine/src/kernels/cuda/native_router.cu
++++ b/engine/src/kernels/cuda/native_router.cu
+@@ -22,6 +22,9 @@
+ // SOFTWARE.
+ #include "strata/kernels/native_router.hpp"
+ #include <cuda_runtime.h>
++#if defined(STRATA_VEGA20_HIP)
++#include "vega20_native.hpp"
++#endif
+ #include <atomic>
+ #include <cfloat>
+ #include <cstddef>
+@@ -275,7 +278,12 @@
+         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
+         || overlap(ids, 10 * 4, weights, 10 * 4))
+         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
+-    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
++#if defined(STRATA_VEGA20_HIP)
++    if (vega20::router_enabled())
++        vega20::pinned(logits, 1, 512, ids, weights, stream);
++    else
++#endif
++        route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -283,7 +291,12 @@
+     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
+         !valid(weights, (size_t) n_tok * 10 * 4))
+         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
+-    route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
++#if defined(STRATA_VEGA20_HIP)
++    if (vega20::router_enabled())
++        vega20::pinned(logits, n_tok, 512, ids, weights, stream);
++    else
++#endif
++        route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+@@ -298,8 +311,13 @@
+         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+         !valid(weights, (size_t) n_tok * k * 4))
+         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+-        logits, ids, weights, n_tok);
++#if defined(STRATA_VEGA20_HIP)
++    if (vega20::router_enabled())
++        vega20::pinned(logits, n_tok, 256, ids, weights, stream);
++    else
++#endif
++        route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }

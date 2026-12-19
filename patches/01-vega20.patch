@@ -1,0 +1,410 @@
+diff --git a/engine/cmake/backends/mgpu.cmake b/engine/cmake/backends/mgpu.cmake
+--- a/engine/cmake/backends/mgpu.cmake
++++ b/engine/cmake/backends/mgpu.cmake
+@@ -35,7 +35,7 @@
+     target_link_libraries(strata-topo PRIVATE strata_mgpu)
+ 
+     # GPU tests: a stated skip (exit 77) on a machine with too few devices, never a silent pass
+-    if(STRATA_BUILD_TESTS)
++    if(STRATA_BUILD_TESTS OR STRATA_VEGA20_HIP)
+       foreach(_t device_guard_test probe_test transport_test)
+         add_executable(mgpu_${_t} tests/mgpu/${_t}.cpp)
+         target_include_directories(mgpu_${_t} PRIVATE ${_strata_gpu_include_directories})
+diff --git a/engine/cmake/hip_backend.cmake b/engine/cmake/hip_backend.cmake
+--- a/engine/cmake/hip_backend.cmake
++++ b/engine/cmake/hip_backend.cmake
+@@ -16,13 +16,23 @@
+ # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
+ # spaces, which foreach(IN LISTS) would otherwise treat as one element.
+ string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
++option(STRATA_VEGA20_HIP "Local gfx906 port of the regular HIP engine (logical warps of 32)" OFF)
++if(STRATA_VEGA20_HIP)
++  if(NOT _strata_hip_norm STREQUAL "gfx906" OR STRATA_HIP_WAVE32_KERNELS OR STRATA_HIP_GFX906)
++    message(FATAL_ERROR "The Vega20 port requires only gfx906 and the regular HIP kernels")
++  endif()
++  # Also tag the prompt libraries which link hip::host directly.
++  add_compile_definitions(STRATA_VEGA20_HIP=1)
++endif()
+ set(STRATA_HIP_ARCH_LIST "")
+ foreach(_arch IN LISTS _strata_hip_norm)
+   if(_arch STREQUAL "")
+     continue()
+   endif()
+   string(REGEX REPLACE ":.*$" "" _base "${_arch}")      # gfx1100:xnack- -> gfx1100
+-  if(_base IN_LIST _strata_hip_validated)
++  if(STRATA_VEGA20_HIP AND _base STREQUAL "gfx906")
++    message(STATUS "Strata: local Vega20 HIP port (wave64 / logical 32)")
++  elseif(_base IN_LIST _strata_hip_validated)
+   elseif(_base IN_LIST _strata_hip_community)
+     message(STATUS "Strata HIP: ${_base} was validated by community reports (docs/AMD_HIP.md)")
+   elseif(_base IN_LIST _strata_hip_unvalidated)
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -20,6 +20,10 @@
+   # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
+   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+ 
++  if(STRATA_VEGA20_HIP)
++    # pinned.cu needs expert_layout() even in the small HIP test executables.
++    target_link_libraries(strata_core INTERFACE "$<LINK_ONLY:strata_kernels_cpu>")
++  endif()
+   add_executable(strata-device src/core/device_main.cpp)
+   target_link_libraries(strata-device PRIVATE strata_core)
+ 
+@@ -651,6 +655,13 @@
+   if(STRATA_ENABLE_HIP)
+     enable_testing()
+     set(_strata_hip_tests)
++    if(STRATA_VEGA20_HIP)
++      add_executable(hip_vega20_wave tests/hip/vega20_wave.hip)
++      target_include_directories(hip_vega20_wave PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
++      target_link_libraries(hip_vega20_wave PRIVATE strata_hip_runtime)
++      add_test(NAME hip_vega20_wave COMMAND hip_vega20_wave)
++      list(APPEND _strata_hip_tests hip_vega20_wave)
++    endif()
+     add_executable(hip_prefill_gemm tests/hip/prefill_gemm.cpp)
+     target_link_libraries(hip_prefill_gemm PRIVATE strata_prefill strata_hip_runtime)
+     add_test(NAME hip_prefill_gemm COMMAND hip_prefill_gemm)
+diff --git a/engine/include/strata/hip_compat/intrinsics.hpp b/engine/include/strata/hip_compat/intrinsics.hpp
+--- a/engine/include/strata/hip_compat/intrinsics.hpp
++++ b/engine/include/strata/hip_compat/intrinsics.hpp
+@@ -98,7 +98,7 @@
+ 
+ // Older HIP has no __syncwarp. A wave barrier alone does not order memory.
+ // Release/acquire fences cover the shared-memory exchange used by attention.
+-#if HIP_VERSION_MAJOR < 7
++#if HIP_VERSION_MAJOR < 7 || defined(STRATA_VEGA20_HIP)
+ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
+     require_full_wave_mask(mask);
+     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+@@ -133,8 +133,27 @@
+ 
+ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
+     require_full_wave_mask(mask);
++#if defined(STRATA_VEGA20_HIP)
++    // Two independent logical warps share a physical wave. __lane_id also works for 2D blocks.
++    const uint64_t bits = __ballot(predicate);
++    return static_cast<uint32_t>(bits >> (__lane_id() & 32u));
++#else
+     return static_cast<unsigned>(__ballot(predicate));
++#endif
+ }
++
++#if defined(STRATA_VEGA20_HIP)
++// The engine uses full masks and integer bin keys. HIP's native match uses physical lanes.
++template <class Key>
++__device__ __forceinline__ unsigned logical_match(uint32_t mask, Key key) {
++    require_full_wave_mask(mask);
++    unsigned same = 0;
++#pragma unroll
++    for (unsigned i = 0; i < 32; ++i)
++        if (__shfl(key, i, 32) == key) same |= 1u << i;
++    return same;
++}
++#endif
+ 
+ }  // namespace strata::hip_compat
+ 
+@@ -147,8 +166,13 @@
+ #define __shfl_down_sync(...) (::strata::hip_compat::shfl_down_sync(__VA_ARGS__))
+ #define __shfl_up_sync(...) (::strata::hip_compat::shfl_up_sync(__VA_ARGS__))
+ #define __shfl_sync(...) (::strata::hip_compat::shfl_sync(__VA_ARGS__))
++#if defined(STRATA_VEGA20_HIP)
++#define __any_sync(mask, pred) (::strata::hip_compat::ballot_sync(static_cast<uint32_t>(mask), (pred)) != 0u)
++#define __all_sync(mask, pred) (::strata::hip_compat::ballot_sync(static_cast<uint32_t>(mask), !(pred)) == 0u)
++#define __match_any_sync(mask, key) (::strata::hip_compat::logical_match(static_cast<uint32_t>(mask), (key)))
++#endif
+ #define __ballot_sync(mask, predicate) (::strata::hip_compat::ballot_sync((mask), (predicate)))
+-#if HIP_VERSION_MAJOR < 7
++#if HIP_VERSION_MAJOR < 7 || defined(STRATA_VEGA20_HIP)
+ #define __syncwarp(...) (::strata::hip_compat::syncwarp(__VA_ARGS__))
+ #endif
+ // AMD's sleep instruction accepts only 0..15; the synchronization loops use it as a
+diff --git a/engine/src/core/device.cu b/engine/src/core/device.cu
+--- a/engine/src/core/device.cu
++++ b/engine/src/core/device.cu
+@@ -58,9 +58,15 @@
+                "); compile it for this card (./setup.sh --backend hip, or -DCMAKE_HIP_ARCHITECTURES=" + arch +
+                ", docs/AMD_HIP.md) or choose another GPU with HIP_VISIBLE_DEVICES";
+     }
++#if defined(STRATA_VEGA20_HIP)
++    if (arch != "gfx906" || p.warpSize != 64) {
++        return card + " is not a gfx906 wave64 device";
++    }
++#else
+     if (p.warpSize != 32) {
+         return card + " runs wave" + std::to_string(p.warpSize) + "; Strata's HIP kernels need wave32";
+     }
++#endif
+     return "";
+ }
+ #endif
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1366,7 +1366,7 @@
+             tap_req_.erase(std::unique(tap_req_.begin(), tap_req_.end()), tap_req_.end());
+             if (lb_ == 0 && !tap_req_.empty()) tap_split_path = tap_path;
+             if (lb_ == 0 && tap_req_.empty())
+-                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%d\n", g.n_layers - 2);
++                std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: STRATA_TAP_LAYERS names no layer in 0..%lld\n", static_cast<long long>(g.n_layers) - 2);
+         } else if (tap_path != nullptr && lb_ == 0) {
+             std::fprintf(stderr, "strata: STRATA_TAP_FILE ignored: the drafter owns this layer split's taps\n");
+         }
+diff --git a/engine/src/kernels/cuda/dflash2.cu b/engine/src/kernels/cuda/dflash2.cu
+--- a/engine/src/kernels/cuda/dflash2.cu
++++ b/engine/src/kernels/cuda/dflash2.cu
+@@ -65,7 +65,7 @@
+ 
+ template <int O>
+ __device__ __forceinline__ int df2_xmov_i32(int v) {
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+     if constexpr (O == 16) return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xfedcba98u, false, false);
+     else return __builtin_amdgcn_update_dpp(0, v, 0x160 + O, 0xf, 0xf, false);
+ #else
+diff --git a/engine/src/kernels/cuda/megakernel_gdn.cu b/engine/src/kernels/cuda/megakernel_gdn.cu
+--- a/engine/src/kernels/cuda/megakernel_gdn.cu
++++ b/engine/src/kernels/cuda/megakernel_gdn.cu
+@@ -40,7 +40,7 @@
+ static_assert(sizeof(Q81Block) == 36 && sizeof(Q80Block) == 34);
+ 
+ __device__ __forceinline__ float warp_sum(float x) {
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+ #define MK_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+     x += MK_DPP(x, 0x161);
+     x += MK_DPP(x, 0x162);
+@@ -56,7 +56,7 @@
+ #endif
+ }
+ __device__ __forceinline__ float warp_max(float x) {
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+ #define MK_DPP(val, c) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(val), c, 0xf, 0xf, false))
+     x = fmaxf(x, MK_DPP(x, 0x161));
+     x = fmaxf(x, MK_DPP(x, 0x162));
+@@ -348,7 +348,7 @@
+     }
+ }
+ 
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+ 
+ __device__ __forceinline__ bool wave0() { return threadIdx.x < WARP; }
+ __device__ __forceinline__ unsigned one0() { return threadIdx.x == 0 ? 1u : 0u; }
+@@ -571,7 +571,7 @@
+ }
+ 
+ int mk_gdn_grid(int n_tok) {
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+     int dev = 0;
+     cudaGetDevice(&dev);
+     const int d = (dev >= 0 && dev < 64) ? dev : 0;
+@@ -583,7 +583,7 @@
+ }
+ 
+ void mk_gdn_dense(const MkGdnArgs& a, int n_tok, void* stream) {
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+     if (n_tok < 1 || n_tok > 8 || a.counters == nullptr) {
+         std::fprintf(stderr, "mk_gdn_dense: invalid arguments\n");
+         std::exit(1);
+diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
+--- a/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -870,7 +870,7 @@
+ // 16-lane row, v_permlanex16 across the two rows - instead of ds_bpermute; the same value moves, so every sum is
+ // unchanged bit for bit.
+ template <bool DPP, int M> __device__ __forceinline__ float shfl_x(float v) {
+-#if defined(__HIPCC__)
++#if defined(__HIPCC__) && !defined(STRATA_VEGA20_HIP)
+     if constexpr (DPP) {
+         const int x = __float_as_int(v);
+         if constexpr (M == 16) return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+diff --git a/engine/src/kernels/cuda/rdna_gr.cu b/engine/src/kernels/cuda/rdna_gr.cu
+--- a/engine/src/kernels/cuda/rdna_gr.cu
++++ b/engine/src/kernels/cuda/rdna_gr.cu
+@@ -25,7 +25,7 @@
+ void rdna_gr_init();
+ void rdna_gr_mark_bad(int dev);
+ 
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+ namespace {
+ 
+ constexpr int N = (int) (strata::core::kCompiledGeometry.n_embd >= 512 ? strata::core::kCompiledGeometry.n_embd : 2560);
+diff --git a/engine/src/kernels/cuda/rdna_mmvq.cu b/engine/src/kernels/cuda/rdna_mmvq.cu
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -20,7 +20,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ 
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+ #include "strata/kernels/hip_unsloth_wmma.hpp"
+ #include "strata/kernels/hip_unsloth_dp4a.hpp"
+ #endif
+@@ -37,7 +37,7 @@
+ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+ bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+ 
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)
+ namespace {
+ 
+ struct Q81 {
+diff --git a/engine/src/kernels/cuda/s26_tsum.cuh b/engine/src/kernels/cuda/s26_tsum.cuh
+--- a/engine/src/kernels/cuda/s26_tsum.cuh
++++ b/engine/src/kernels/cuda/s26_tsum.cuh
+@@ -11,7 +11,7 @@
+ 
+ namespace strata::kernels::s26ts {
+ 
+-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)   // (permlanex16 / DPP row_xmask: gfx10+ only)
++#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_VEGA20_HIP)   // (permlanex16 / DPP row_xmask: gfx10+ only)
+ __device__ __forceinline__ float xmov16(float v) {
+     return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u,
+                                                        false, false));
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -451,8 +451,19 @@
+         const float x = fmaf(bo[t * N + d], sc, r[d]);
+         r[d] = x;
+         v[k] = x;
++#if defined(STRATA_VEGA20_HIP)
++        xs[d] = x;
++#else
+         ss += x * x;
+-    }
++#endif
++    }
++#if defined(STRATA_VEGA20_HIP)
++    // Match the aligned path's FP32 rounding boundary on Vega 20. With an odd
++    // stride, accumulating directly from the updated register changes rs bits.
++    __syncthreads();
++#pragma unroll
++    for (int d = threadIdx.x; d < N; d += 256) ss += xs[d] * xs[d];
++#endif
+     const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+     if (threadIdx.x == 0) rs_out[row] = rs;
+     k = 0;
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1692,7 +1692,7 @@
+                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
+                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
+                  "                       when you give none) and the prompt does not use CPU experts\n"
+-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
++                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
+                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
+                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
+                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
+diff --git a/engine/tests/hip/intrinsics.cpp b/engine/tests/hip/intrinsics.cpp
+--- a/engine/tests/hip/intrinsics.cpp
++++ b/engine/tests/hip/intrinsics.cpp
+@@ -130,8 +130,13 @@
+     CHECK(hipGetDevice(&device));
+     hipDeviceProp_t properties{};
+     CHECK(hipGetDeviceProperties(&properties, device));
+-    if (properties.warpSize != kLanes) {
+-        std::fprintf(stderr, "expected wave32, got wave%d\n", properties.warpSize);
++#if defined(STRATA_VEGA20_HIP)
++    constexpr int expectedWave = 64;
++#else
++    constexpr int expectedWave = kLanes;
++#endif
++    if (properties.warpSize != expectedWave) {
++        std::fprintf(stderr, "expected wave%d, got wave%d\n", expectedWave, properties.warpSize);
+         return 1;
+     }
+ 
+diff --git a/engine/tests/hip/vega20_wave.hip b/engine/tests/hip/vega20_wave.hip
+new file mode 100644
+--- /dev/null
++++ b/engine/tests/hip/vega20_wave.hip
+@@ -0,0 +1,79 @@
++// Vega 20: the upper logical warp must not use the lower warp's votes or reductions.
++#include <cuda_runtime.h>
++#include "s26_tsum.cuh"
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <initializer_list>
++
++namespace {
++constexpr int N = 128;
++constexpr unsigned full = 0xffffffffu;
++struct Out { unsigned votes, equal; int any, all, bcast, up, down, xorr, lds, dot; float sum, tsum; };
++__global__ void probe(Out* values, int seed) {
++    const int t = threadIdx.y * blockDim.x + threadIdx.x;
++    const int w = t >> 5, i = t & 31, x = t + seed;
++    __shared__ int exchange[N];
++    exchange[t] = x;
++    __syncwarp();
++    Out r{};
++    r.lds = exchange[t ^ 31];
++    r.votes = __ballot_sync(full, (i + w) % 3 == 0);
++    r.equal = __match_any_sync(full, i % (3 + w));
++    r.any = __any_sync(full, (w & 1) && i == 30);
++    r.all = __all_sync(full, (w & 1) || i != 1);
++    r.bcast = __shfl_sync(full, x, 17);
++    r.up = __shfl_up_sync(full, x, 1);
++    r.down = __shfl_down_sync(full, x, 1);
++    r.xorr = __shfl_xor_sync(full, x, 16);
++    r.dot = __dp4a(static_cast<int>(0xff020380u), 0x0103fe02, x);
++    r.sum = strata::kernels::s26ts::tplain<16>(float(x));
++    float v[4] = {float(x), float(x+1), float(x+2), float(x+3)};
++    r.tsum = strata::kernels::s26ts::tsum<4>(v, i);
++    values[t] = r;
++}
++}
++#define HIP_OK(call) do { auto e = (call); if (e != hipSuccess) { \
++    std::fprintf(stderr, "%s: %s\n", #call, hipGetErrorString(e)); return 2; } } while (0)
++int main() {
++    int n = 0;
++    HIP_OK(hipGetDeviceCount(&n));
++    if (!n) return 2;
++    for (int d=0; d<n; ++d) {
++        HIP_OK(hipSetDevice(d));
++        hipDeviceProp_t prop{};
++        HIP_OK(hipGetDeviceProperties(&prop, d));
++        if (prop.warpSize != 64 || std::strncmp(prop.gcnArchName, "gfx906", 6) != 0) return 2;
++        char pci[32]{};
++        HIP_OK(hipDeviceGetPCIBusId(pci, sizeof pci, d));
++        Out buf[N], *gpu = nullptr;
++        HIP_OK(hipMalloc(&gpu, sizeof buf));
++        int errors = 0;
++        for (int seed : {3, 139, -93}) {
++            hipLaunchKernelGGL(probe, dim3(1), dim3(16,8), 0, 0, gpu, seed);
++            HIP_OK(hipGetLastError());
++            HIP_OK(hipMemcpy(buf, gpu, sizeof buf, hipMemcpyDeviceToHost));
++            for(int t=0; t<N; ++t) {
++                const int w=t/32, i=t%32, x=t+seed;
++                const auto& r=buf[t];
++                unsigned votes=0, equal=0;
++                int sum=0;
++                for(int j=0; j<32; ++j) {
++                    if ((j+w)%3==0) votes |= 1u<<j;
++                    if (j%(3+w)==i%(3+w)) equal |= 1u<<j;
++                    sum += 32*w+j+seed;
++                }
++                const int token=2*((i>>4)&1)+((i>>3)&1);
++                if(r.votes!=votes || r.equal!=equal || r.any!=(w&1) || r.all!=(w&1) ||
++                   r.bcast!=x-i+17 || r.up!=x-(i>0) || r.down!=x+(i<31) || r.xorr!=(t^16)+seed ||
++                   r.lds!=(t^31)+seed || r.dot!=x-257 || r.sum!=sum || r.tsum!=sum+32*token) {
++                    if(errors++ < 3) std::fprintf(stderr,"t=%d votes=%08x equal=%08x any=%d all=%d b=%d up=%d down=%d xor=%d lds=%d dot=%d sum=%g tsum=%g\n",t,r.votes,r.equal,r.any,r.all,r.bcast,r.up,r.down,r.xorr,r.lds,r.dot,r.sum,r.tsum);
++                }
++            }
++        }
++        HIP_OK(hipFree(gpu));
++        std::printf("VEGA20 device=%d pci=%s arch=%s wave=%d logical=32 rows=%d errors=%d\n",d,pci,prop.gcnArchName,prop.warpSize,N*3,errors);
++        if(errors) return 1;
++    }
++    return 0;
++}

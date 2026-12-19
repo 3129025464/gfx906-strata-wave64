@@ -1,0 +1,118 @@
+diff --git a/engine/cmake/hip_backend.cmake b/engine/cmake/hip_backend.cmake
+--- a/engine/cmake/hip_backend.cmake
++++ b/engine/cmake/hip_backend.cmake
+@@ -16,7 +16,7 @@
+ # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
+ # spaces, which foreach(IN LISTS) would otherwise treat as one element.
+ string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
+-option(STRATA_VEGA20_HIP "Local gfx906 port of the regular HIP engine (logical warps of 32)" OFF)
++option(STRATA_VEGA20_HIP "gfx906 Native Wave64 selection and logical-32 fallback on regular HIP" OFF)
+ if(STRATA_VEGA20_HIP)
+   if(NOT _strata_hip_norm STREQUAL "gfx906" OR STRATA_HIP_WAVE32_KERNELS OR STRATA_HIP_GFX906)
+     message(FATAL_ERROR "The Vega20 port requires only gfx906 and the regular HIP kernels")
+@@ -31,7 +31,7 @@
+   endif()
+   string(REGEX REPLACE ":.*$" "" _base "${_arch}")      # gfx1100:xnack- -> gfx1100
+   if(STRATA_VEGA20_HIP AND _base STREQUAL "gfx906")
+-    message(STATUS "Strata: local Vega20 HIP port (wave64 / logical 32)")
++    message(STATUS "Strata: gfx906 Native Wave64 Release (selection + logical-32 fallback)")
+   elseif(_base IN_LIST _strata_hip_validated)
+   elseif(_base IN_LIST _strata_hip_community)
+     message(STATUS "Strata HIP: ${_base} was validated by community reports (docs/AMD_HIP.md)")
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -661,6 +661,12 @@
+       target_link_libraries(hip_vega20_wave PRIVATE strata_hip_runtime)
+       add_test(NAME hip_vega20_wave COMMAND hip_vega20_wave)
+       list(APPEND _strata_hip_tests hip_vega20_wave)
++      target_sources(strata_kernels PRIVATE src/kernels/cuda/vega20_native.hip)
++      add_executable(hip_vega20_native tests/hip/vega20_native.cpp)
++      target_include_directories(hip_vega20_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
++      target_link_libraries(hip_vega20_native PRIVATE strata_kernels strata_hip_runtime)
++      add_test(NAME hip_vega20_native COMMAND hip_vega20_native)
++      list(APPEND _strata_hip_tests hip_vega20_native)
+     endif()
+     add_executable(hip_prefill_gemm tests/hip/prefill_gemm.cpp)
+     target_link_libraries(hip_prefill_gemm PRIVATE strata_prefill strata_hip_runtime)
+diff --git a/engine/src/kernels/cuda/router_top10.cu b/engine/src/kernels/cuda/router_top10.cu
+--- a/engine/src/kernels/cuda/router_top10.cu
++++ b/engine/src/kernels/cuda/router_top10.cu
+@@ -55,6 +55,9 @@
+ #include "strata/core/nv8211.hpp"
+ 
+ #include <cuda_runtime.h>
++#if defined(STRATA_VEGA20_HIP)
++#include "vega20_native.hpp"
++#endif
+ 
+ #include <cmath>
+ #include <cstdio>
+@@ -452,7 +455,12 @@
+         static const bool old = std::getenv("STRATA_HIP_ROUTER_OLD") != nullptr;
+ #endif
+         if (!old && n_tokens > 0 && n_expert > 64 && n_expert <= 512 && k > 0 && k <= 32) {
+-            launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
++#if defined(STRATA_VEGA20_HIP)
++            if (vega20::router_enabled())
++                vega20::router(logits, n_tokens, n_expert, k, ids, weights, stream);
++            else
++#endif
++                launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
+             const cudaError_t e = cudaGetLastError();
+             if (e != cudaSuccess) {
+                 std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
+diff --git a/engine/src/kernels/cuda/dflash2.cu b/engine/src/kernels/cuda/dflash2.cu
+--- a/engine/src/kernels/cuda/dflash2.cu
++++ b/engine/src/kernels/cuda/dflash2.cu
+@@ -17,6 +17,9 @@
+ #endif
+ #include <cuda_fp16.h>
+ #include <cuda_runtime.h>
++#if defined(STRATA_VEGA20_HIP)
++#include "vega20_native.hpp"
++#endif
+ 
+ #include <cfloat>
+ #include <cmath>
+@@ -3604,6 +3607,15 @@
+ 
+ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
++#if defined(STRATA_VEGA20_HIP)
++    // One physical wave per chunk; at most 32 entries per lane. Larger
++    // vocabularies retain the portable block path and its scratch layout.
++    if (vega20::draft_enabled() && n > 0 && n <= 131072 && rows > 0 && rows <= 65535) {
++        vega20::draft(logits, n, idx_map, rows, scratch, val, tok, stream);
++        check("vega20_draft_w64");
++        return;
++    }
++#endif
+     float* cval = reinterpret_cast<float*>(scratch);
+     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
+     launch_pdl(topk_part_kernel, dim3(rows, kDf2TopBlocks), dim3(256), 0, (cudaStream_t) stream, logits, n, cval, cidx);
+diff --git a/engine/src/kernels/cuda/sampler.cu b/engine/src/kernels/cuda/sampler.cu
+--- a/engine/src/kernels/cuda/sampler.cu
++++ b/engine/src/kernels/cuda/sampler.cu
+@@ -27,6 +27,9 @@
+ #include "strata/core/kqp_amd.hpp"
+ 
+ #include <cuda_runtime.h>
++#if defined(STRATA_VEGA20_HIP)
++#include "vega20_native.hpp"
++#endif
+ 
+ #include <atomic>
+ #include <cmath>
+@@ -1420,6 +1423,11 @@
+         }();
+         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
+         const int gthreads = 1024;
++#if defined(STRATA_VEGA20_HIP)
++        if (multi && shmem == 0 && !p.logit_bias && n_vocab >= 4096 && n_vocab <= (1 << 24) && vega20::greedy_enabled())
++            vega20::greedy(logits, n_tokens, n_vocab, out, stream);
++        else
++#endif
+         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);

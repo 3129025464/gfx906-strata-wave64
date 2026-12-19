@@ -1,0 +1,16 @@
+/build/
+/src/
+/context/
+/out/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.tgz
+*.tar*
+*.zip
+*.log
+*.o
+*.so*
+.env*
+__pycache__/
