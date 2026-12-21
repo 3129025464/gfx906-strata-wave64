@@ -1,0 +1,112 @@
+--- a/terminal/strata_cli/launch/settings.py
++++ b/terminal/strata_cli/launch/settings.py
+@@ -206,6 +206,38 @@
+     tuned_at: str | None = None
+     last_used: str | None = None
+     created: str | None = None
++
++    def vega20_model_key(self) -> tuple | None:
++        """Identity before changing a local Vega preset. Do not affect stock profiles."""
++        if "STRATA_VEGA20_W64" not in self.extra or not (self.model or self.model_path or self.custom_id):
++            return None
++        return self.family, self.model, self.model_path, self.custom_id
++
++    def reset_vega20_tuning(self, previous: tuple | None) -> bool:
++        """A different model needs a different launch config, not another HIP install."""
++        if previous is None or previous == self.vega20_model_key():
++            return False
++        # Only drop our model-specific settings. Preserve VM, P2P, Wave64, access,
++        # card choices, vision and unrelated manual options. New explicit flags win.
++        overrides = {
++            "--draft", "--draft-conf", "--pcie-frac", "--spec", "STRATA_EXP_MODE", "STRATA_GDN_SPLIT",
++            "STRATA_HEAD_MIX_MULTI", "STRATA_LFUSE", "STRATA_PLE_BATCH", "STRATA_PREFILL_PIPE",
++            "STRATA_PREFILL_PIPE_FLOOR", "STRATA_QFUSE", "STRATA_REPEATABLE", "STRATA_SPLIT_DFLASH2",
++            "STRATA_SPLIT_OVERLAP", "STRATA_TSUM", "STRATA_VEGA20_TAP_PEER", "STRATA_VEGA20_MTP_PIPE",
++            "STRATA_W64_Q8", "STRATA_VEGA20_TRACE",
++        }
++        self.extra = {k: v for k, v in self.extra.items() if k not in overrides}
++        self.tuned_preset = self.tuned_at = None
++        self.tune, self.tune_allow_small = "skip", False
++        self.draft_vocab = None
++        if self.mtp != "off":
++            self.mtp = None
++        if self.drafting != "off":
++            self.drafting = None
++        # The run profile and its calibration are keyed by name. Use the new
++        # model's default unless the user supplies a name on the Save step.
++        self.name = self.last_used = self.created = None
++        return True
+ 
+     @property
+     def is_tuned(self) -> bool:
+--- a/terminal/strata_cli/launch/cmd.py
++++ b/terminal/strata_cli/launch/cmd.py
+@@ -318,6 +318,7 @@
+     from strata_cli.launch import store
+     notices: list[str] = []
+     s = store.load(a.preset) if a.preset else S.LaunchSettings()
++    previous = s.vega20_model_key()
+     if a.preset and s.family == "hy4-flash" and getattr(a, "resident_experts", None) is not None:
+         s.extra.pop("--expert-host", None)
+     if a.preset and getattr(a, "dfly_model", None):
+@@ -377,6 +378,9 @@
+         if found:
+             raise ValueError(folders.words(found))                  # one plain line and a next step, before anything is written (B05)
+         s.data_dir = a.data_dir
++    if s.reset_vega20_tuning(previous):
++        notices.append(S.Notice("warn", "Different model: the old Vega 20 tuning was not copied.",
++                                "Choose a new preset name and tune this model separately if needed."))
+     if a.context:
+         s.context = a.context
+     if a.kv:
+--- a/terminal/strata_cli/launch/screens.py
++++ b/terminal/strata_cli/launch/screens.py
+@@ -712,6 +712,7 @@
+         cur = self.menu().current
+         if cur is not None:
+             s = self.ctx.settings
++            previous = s.vega20_model_key()
+             fam, model, *more = cur.key
+             if more:                                         # a custom build of this family: its base model's settings, its own files and run config
+                 entry = next((e for e in custom.entries(self.ctx.catalog) if e["id"] == more[0]), None)
+@@ -722,6 +723,7 @@
+                     s.model_path = None
+                 custom.clear(s)
+                 s.family, s.model = fam, model
++            self.reset_vega20_tuning(previous)
+             self.ctx.refresh_disk()
+             from strata_cli.launch import modelstate
+             s.drafting = modelstate.drafting_for_family(s.drafting, fam)         # the other families have no Drafting choice: back to Auto
+@@ -766,6 +768,12 @@
+             return
+         self.check_own(path)
+ 
++    def reset_vega20_tuning(self, previous: tuple | None) -> None:
++        if self.ctx.settings.reset_vega20_tuning(previous):
++            self.ctx.invalidate_rows()
++            self.ctx.tune_chosen = False
++            self.ctx.notes.append("Different model: Vega 20 hardware options kept. Tune this model separately if needed.")
++
+     def check_own(self, path: str) -> None:
+         from strata_control import models
+         problem = models.own_path_problem(path)
+@@ -784,8 +792,10 @@
+         sel = plan.get("candidate_selection") or {}
+         if sel.get("family") and sel.get("model") and not plan.get("issues"):
+             s = self.ctx.settings
++            previous = s.vega20_model_key()
+             s.model_path, s.family, s.model = models.import_target(path, plan), sel["family"], sel["model"]
+             custom.clear(s)
++            self.reset_vega20_tuning(previous)
+             from strata_cli.launch import modelstate
+             s.drafting = modelstate.drafting_for_family(s.drafting, s.family)
+             if s.family in ("hy4-flash", "inkling-2-mini"):
+@@ -1325,7 +1335,7 @@
+ 
+     def has_hip_readers(self) -> bool:
+         """Only offer both choices when both readers are in the selected gfx906 component."""
+-        if self.ctx.settings.family != "qwen" or not any(
++        if self.ctx.settings.family not in ("qwen", "qwen36", "unsloth") or not any(
+                 g.get("arch") == "gfx906" for g in self.ctx.computer.usable_gpus):
+             return False
+         catalog = self.ctx.catalog

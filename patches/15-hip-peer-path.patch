@@ -1,0 +1,39 @@
+--- a/engine/src/mgpu/probe.cpp
++++ b/engine/src/mgpu/probe.cpp
+@@ -453,7 +453,13 @@
+             fji.gbps_p2p = p2p_gbps(dj.ordinal, di.ordinal, o.bw_bytes, o.reps);
+             fij.lat_p2p_us = p2p_latency_us(di.ordinal, dj.ordinal, o.lat_samples);
+             fji.lat_p2p_us = p2p_latency_us(dj.ordinal, di.ordinal, o.lat_samples);
++#if defined(STRATA_USE_HIP)
++            // Native peer atomics are not evidence of NVLink on AMD. Retain the
++            // measured bandwidth/latency checks in automatic transport choice.
++            const Path p = Path::P2PDirect;
++#else
+             const Path p = (fij.atomics && fji.atomics) ? Path::P2PNvlink : Path::P2PDirect;
++#endif
+             fij.path = fji.path = p;
+             fij.why = fji.why = safe ? std::string() : std::string("P2P proven by an exact copy although the board has no shared PCIe bridge (forced past the host-bridge rule)");
+         }
+--- a/engine/tests/mgpu/probe_test.cpp
++++ b/engine/tests/mgpu/probe_test.cpp
+@@ -48,6 +48,9 @@
+             const Link& l = s.link(i, j);
+             const std::string t = "link " + std::to_string(i) + "->" + std::to_string(j) + ": ";
+             check(l.path != Path::None, t + "has a path");
++#if defined(STRATA_USE_HIP)
++            check(l.path != Path::P2PNvlink, t + "AMD peer atomics never imply NVLink");
++#endif
+             check(l.gbps_staged > 0.3 && l.gbps_staged < 2000.0 && l.lat_staged_us > 0.0, t + "staged figures present");
+             check(l.path == s.link(j, i).path, t + "the path is the same both ways");
+             if (p2p(l.path)) check(l.data_ok && l.gbps_p2p > 0.0 && l.lat_p2p_us > 0.0 && l.can_access, t + "a P2P path was proven and measured");
+--- a/engine/cmake/backends/mgpu.cmake
++++ b/engine/cmake/backends/mgpu.cmake
+@@ -15,7 +15,7 @@
+     target_link_libraries(strata_mgpu_core PUBLIC strata_warnings ${CMAKE_DL_LIBS})
+   endif()
+ 
+-  if(STRATA_BUILD_TESTS)
++  if(STRATA_BUILD_TESTS OR STRATA_VEGA20_HIP)
+     foreach(_t device_set_test placement_test transport_choice_test pcie_link_test)
+       add_executable(mgpu_${_t} tests/mgpu/${_t}.cpp)
+       target_link_libraries(mgpu_${_t} PRIVATE strata_mgpu_core)

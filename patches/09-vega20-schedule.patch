@@ -1,0 +1,146 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -52,6 +52,9 @@
+ #include "strata/core/batch_telemetry.hpp"
+ #include "strata/core/dma_batch.hpp"
+ #include "strata/program/adaptive_range.hpp"
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++#include "strata/program/vega20_schedule.hpp"
++#endif
+ #include "strata/core/run_manifest.hpp"
+ #include "strata/core/device.hpp"
+ #include "strata/core/remote_expert_opt.hpp"
+@@ -7732,16 +7735,36 @@
+         return e != nullptr && e[0] == '1';
+     }();
+     const bool batch_blocks_pw = o.batch != 0 && !pw_with_batch;
++    // gfx906 follows the gfx12 scheduling pattern, NOT its architecture predicate.
++    // Preserve the upstream window override, minimum-stage check and VRAM budgets.
++    const bool vega_mtp = [&] {
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && !defined(STRATA_WITH_LOOP) && !defined(_WIN32)
++        const char* ask = std::getenv("STRATA_VEGA20_MTP_PIPE");
++        if (!ask || std::strcmp(ask, "1")) return false;
++        const strata::program::vega20::Split split{
++            o.serve, multi_gpu && !split_same && split_devs.size() == 1, mtp_first_ok,
++            !o.draft_auto && (o.draft.empty() || o.draft == "mtp"), o.adapt_async != 0,
++            o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0,
++            o.batch, o.peer_device, o.pipeline_windows};
++        if (const char* reason = strata::program::vega20::blocked(split, std::getenv("STRATA_MTP_STAGE0"))) {
++            std::fprintf(stderr, "strata gfx906: dual-stage MTP policy not selected: %s\n", reason);
++            return false;
++        }
++        return true;
++#else
++        return false;
++#endif
++    }();
+     const bool pw_auto = o.pipeline_windows < 0;
+     if (pw_auto) {
+         static const char* ae = std::getenv("STRATA_PIPELINE_AUTO");
+         static const char* am = std::getenv("STRATA_PIPELINE_AUTO_MIN_STAGES");
+         // two stages pay off only with the drafter on the first card (0.1.44, mtp_first): its chain no longer shares the last card with the window
+         const size_t min_st = am != nullptr ? (size_t) std::max(2, std::atoi(am))
+-                                            : (mtp_first_ok && mtp_first_default_on() ? 2 : 3);
++                                            : (mtp_first_ok && (vega_mtp || mtp_first_default_on()) ? 2 : 3);
+         bool on = o.serve && multi_gpu && !split_same && split_devs.size() + 1 >= min_st && !(ae != nullptr && std::atoi(ae) == 0);
+ #if defined(STRATA_USE_HIP)
+-        on = on && decode_defaults_arch_ok();
++        on = on && (vega_mtp || decode_defaults_arch_ok());
+ #else
+         on = false;
+ #endif
+@@ -7784,7 +7807,7 @@
+             // #2637: the default (above) takes two stages only with the draft layer on the first card (mtp_first); asked for by
+             // hand it was taken without a word.  Recommend, never force: it stays on as asked, and the line says what it costs.
+             const char* e0 = std::getenv("STRATA_MTP_STAGE0");
+-            const bool first_card = mtp_first_ok && (e0 != nullptr ? std::atoi(e0) != 0 : mtp_first_default_on());
++            const bool first_card = mtp_first_ok && (e0 != nullptr ? std::atoi(e0) != 0 : (vega_mtp || mtp_first_default_on()));
+             if (!first_card)
+                 std::fprintf(stderr, "strata generate: note: --pipeline-windows %d on a layer split of two stages without the draft layer "
+                                      "on the first card (%s): the draft chain then shares the last card with its window and the "
+@@ -7917,7 +7940,7 @@
+         if (!mtp_first_ok || o.pipeline_windows < 2 || stages.empty() || batch_blocks_pw) return false;
+         const char* e = std::getenv("STRATA_MTP_STAGE0");
+         if (e != nullptr) return std::atoi(e) != 0;   // 0 keeps the drafter on the last card, 1 asks for the first
+-        return mtp_first_default_on();
++        return vega_mtp || mtp_first_default_on();
+     }();
+     // DFlash2 on a layer split: its card is the LAST stage's by default (the head rows, the embedding path and the Main role are there; only the
+     // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (a measurement seam, not a default).
+@@ -16139,6 +16162,9 @@
+                     stage_ver_p(st, par).set_always_publish(true);
+                 }
+         }
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++        bool vega_second_peer = false;
++#endif
+         if (n_stages > 1) {
+             // pipelined slot groups write their rows at hbase = group * rows-per-group, so with more than
+             // kVerifyNarrowT slots in groups the hand-off holds one row per slot (otherwise kVerifyNarrowT, as before; a
+@@ -16192,6 +16218,8 @@
+                 }
+ #if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
+                 if (p2p_handoff && !split_same && dev_from != dev_to) {
++                    vega_second_peer = strata::program::vega20::odd_peer(vega_mtp && mtp_first, p2p_allocated,
++                                                                          n_stages, o.pipeline_windows);
+                     if (p2p_allocated && n_stages == 2) {
+ #if !defined(_WIN32) && !defined(STRATA_WITH_LOOP)
+                         const char* request = std::getenv("STRATA_SPLIT_OVERLAP");
+@@ -16367,6 +16395,32 @@
+                               (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
+             std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
+             for (float*& h : hand_b) {
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++                // Do not alias the even handoff: both parities may be live. The first
++                // allocation proves bidirectional peer access on these same devices.
++                // The pipeline retains its own producer/consumer fences, not the
++                // single-window event path. Both buffers live for the serving session.
++                if (vega_second_peer) {
++                    const strata::core::OnDevice on_dst(stages.front()->dev);
++                    const auto rc = hipMalloc(reinterpret_cast<void**>(&h), hb);
++                    if (rc == hipSuccess) {
++                        if (hipMemset(h, 0, hb) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
++                            (void) hipFree(h);
++                            std::fprintf(stderr, "strata gfx906: odd-window initialization failed\n");
++                            return 1;
++                        }
++                        std::fprintf(stderr, "strata gfx906: odd-window handoff: P2P VRAM (%zu bytes)\n", hb);
++                        continue;
++                    }
++                    if (rc != hipErrorOutOfMemory) {
++                        std::fprintf(stderr, "strata gfx906: odd-window allocation: %s\n", hipGetErrorString(rc));
++                        return 1;
++                    }
++                    (void) hipGetLastError();
++                    h = nullptr;
++                }
++                if (vega_mtp) std::fprintf(stderr, "strata gfx906: odd-window handoff: mapped host fallback\n");
++#endif
+                 float* hh = nullptr;
+                 if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                     cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
+@@ -28407,6 +28461,11 @@
+                 if (!pl_prepare(err)) {
+                     std::printf("ERR %s\n", err.c_str());
+                     return 1;
++                }
++                if (vega_mtp && mtp_first) {
++                    static bool announced = false;
++                    if (!announced) std::fprintf(stderr, "strata gfx906: entering two-window MTP decode, stage 0 drafter\n");
++                    announced = true;
+                 }
+                 struct PW {
+                     int T = 0, seq = 0;
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -670,6 +670,10 @@
+       target_link_libraries(hip_vega20_native PRIVATE strata_kernels strata_hip_runtime)
+       add_test(NAME hip_vega20_native COMMAND hip_vega20_native)
+       list(APPEND _strata_hip_tests hip_vega20_native)
++      add_executable(hip_vega20_schedule tests/hip/vega20_schedule.cpp)
++      target_include_directories(hip_vega20_schedule PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++      add_test(NAME hip_vega20_schedule COMMAND hip_vega20_schedule)
++      list(APPEND _strata_hip_tests hip_vega20_schedule)
+     endif()
+     add_executable(hip_prefill_gemm tests/hip/prefill_gemm.cpp)
+     target_link_libraries(hip_prefill_gemm PRIVATE strata_prefill strata_hip_runtime)

@@ -1,0 +1,12 @@
+--- a/terminal/strata_cli/launch/settings.py
++++ b/terminal/strata_cli/launch/settings.py
+@@ -225,6 +225,9 @@
+             "STRATA_PREFILL_PIPE_FLOOR", "STRATA_QFUSE", "STRATA_REPEATABLE", "STRATA_SPLIT_DFLASH2",
+             "STRATA_SPLIT_OVERLAP", "STRATA_TSUM", "STRATA_VEGA20_TAP_PEER", "STRATA_VEGA20_MTP_PIPE",
+             "STRATA_W64_Q8", "STRATA_VEGA20_TRACE",
++            "--short-read", "--spec-min-p", "STRATA_ADAPT_MID", "STRATA_ATTN_LANECELL",
++            "STRATA_FUSE_HITS", "STRATA_FUSE_WAIT", "STRATA_MMVF_ROWS",
++            "STRATA_MTP_2TIER_VOCAB", "STRATA_MTP_HIP_PRIO",
+         }
+         self.extra = {k: v for k, v in self.extra.items() if k not in overrides}
+         self.tuned_preset = self.tuned_at = None

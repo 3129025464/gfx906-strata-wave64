@@ -1,0 +1,86 @@
+--- a/engine/tests/hip/mapped_alias.cpp
++++ b/engine/tests/hip/mapped_alias.cpp
+@@ -5,18 +5,10 @@
+ // hipMemcpyAsync(..., hipMemcpyDeviceToDevice) into a hipHostGetDevicePointer alias, then waits for
+ // a doorbell that copy should have published. This test pins down the properties that decide it.
+ //
+-// On Linux the alias is a device address of the pinned host memory, a D2D copy lands, the host sees
+-// it, and a kernel reads it. On Windows (#325, RX 9070 XT) the runtime hands back the HOST pointer
+-// itself (unified addressing; this test prints both addresses), and a D2D copy into it does not
+-// publish - hip_handoff's timeout there. The engine itself runs on Windows (the reporter's serving
+-// run gave correct answers), so kernels reading mapped memory through that address work; only the
+-// copy-engine path does not. src/core/native_head.cpp keeps the token embedding in VRAM when the
+-// alias is refused outright.
+-//
+-// Reporting, not gating: a Windows host is EXPECTED to fail some checks below, so this test exits 0
+-// whenever it ran at all, and 77 (skipped) without a device. When the alias IS the host pointer the
+-// D2D copy is not attempted (it may fault rather than report); the kernel read is, since that is
+-// what the engine relies on.
++// HIP on Linux can return either a separate address or the host address (UVA).
++// Pointer inequality is not a correctness criterion. Check mapped kernel reads,
++// copy in the direction appropriate to the actual address and verify host visibility.
++// Never force a D2D transfer to a UVA host pointer. This is separate from GPU peer VRAM.
+ 
+ #include "strata/kernels/elementwise.hpp"
+ 
+@@ -72,38 +64,36 @@
+         std::printf("hipHostGetDevicePointer failed: native_head.cpp keeps the embedding in VRAM here\n");
+         (void) hipGetLastError();
+         STRATA_GPU_REPORT(hipHostFree(host));
+-        return 0;
++        return 1;
+     }
+     const bool distinct = alias != reinterpret_cast<void*>(host);
+     std::printf("\n  host  %p\n  alias %p\n  -> %s\n\n", static_cast<void*>(host), alias,
+                 distinct ? "a distinct device address" : "the host pointer itself (unified addressing)");
+-    report("the alias is a distinct device address", distinct);
++    hipPointerAttribute_t attrs{};
++    report("HIP resolves the mapped device pointer",
++           hipPointerGetAttributes(&attrs, host) == hipSuccess && attrs.devicePointer == alias);
+ 
+     // What the engine relies on: a kernel reading mapped host memory through the alias.
+     for (int64_t i = 0; i < n; ++i) host[i] = pattern[size_t(i)];
+     report("a kernel reads the alias correctly", kernel_reads(reinterpret_cast<const float*>(alias), pattern));
+ 
+-    // What tests/hip/handoff.cpp attempts: a DeviceToDevice copy INTO the alias, seen by the host.
+-    if (distinct) {
+-        float* device = nullptr;
+-        std::vector<float> twice(pattern);
+-        for (float& v : twice) v *= 2.0f;
+-        if (hipMalloc(reinterpret_cast<void**>(&device), bytes) == hipSuccess &&
+-            hipMemcpy(device, twice.data(), bytes, hipMemcpyHostToDevice) == hipSuccess) {
+-            const hipError_t copy = hipMemcpy(alias, device, bytes, hipMemcpyDeviceToDevice);
+-            report("a D2D copy into the alias succeeds", copy == hipSuccess);
+-            bool seen = hipDeviceSynchronize() == hipSuccess;
+-            for (int64_t i = 0; seen && i < n; ++i) seen = host[i] == twice[size_t(i)];
+-            report("the host sees a D2D copy into the alias", seen);
+-        }
+-        if (device) STRATA_GPU_REPORT(hipFree(device));
+-        (void) hipGetLastError();
+-    } else {
+-        std::printf("  the D2D copy into the alias is not attempted: with alias == host it may fault rather than\n"
+-                    "  report (tests/hip/handoff's timeout on Windows)\n");
++    float* device = nullptr;
++    std::vector<float> twice(pattern);
++    for (float& v : twice) v *= 2.0f;
++    const bool uploaded = hipMalloc(reinterpret_cast<void**>(&device), bytes) == hipSuccess &&
++                          hipMemcpy(device, twice.data(), bytes, hipMemcpyHostToDevice) == hipSuccess;
++    report("VRAM test data uploaded", uploaded);
++    if (uploaded) {
++        const auto kind = distinct ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
++        const bool copied = hipMemcpy(alias, device, bytes, kind) == hipSuccess && hipDeviceSynchronize() == hipSuccess;
++        report(distinct ? "D2D to mapped alias" : "D2H to pinned host pointer (UVA)", copied);
++        bool seen = copied;
++        for (int64_t i = 0; seen && i < n; ++i) seen = host[i] == twice[size_t(i)];
++        report("the host observes every updated value", seen);
++        report("a kernel sees the updated mapped values", seen && kernel_reads(static_cast<const float*>(alias), twice));
+     }
+-
+-    std::printf("\n%d check(s) did not hold (a Windows host is expected to fail some)\n", not_held);
+-    STRATA_GPU_REPORT(hipHostFree(host));
+-    return 0;
++    if (device) report("free device storage", hipFree(device) == hipSuccess);
++    report("free host storage", hipHostFree(host) == hipSuccess);
++    std::printf("hip_mapped_alias: %d failures\n", not_held);
++    return not_held == 0 ? 0 : 1;
+ }

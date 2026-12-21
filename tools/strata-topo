@@ -1,0 +1,7 @@
+#!/bin/sh
+# The Terminal executes this helper directly, outside the serving environment.
+set -eu
+here=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+export LD_LIBRARY_PATH="$here/lib:$here/lib/rocm_sysdeps${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export HIP_MEM_POOL_USE_VM="${HIP_MEM_POOL_USE_VM:-0}"
+exec "$here/libexec/strata-topo" "$@"

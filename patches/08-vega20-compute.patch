@@ -1,0 +1,57 @@
+--- a/engine/include/strata/hip_compat/intrinsics.hpp
++++ b/engine/include/strata/hip_compat/intrinsics.hpp
+@@ -25,6 +25,9 @@
+     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
+     // portable path for other HIP compilers/targets.
+     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
++#elif defined(STRATA_VEGA20_HIP) && defined(__gfx906__) && __has_builtin(__builtin_amdgcn_sdot4)
++    // Vega 20 has the signed dot4 instruction, not gfx11's mixed-sign sudot4.
++    return __builtin_amdgcn_sdot4(a, b, c, false);
+ #elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
+     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
+     // signed x signed byte products accumulated modulo 2^32, no clamp.
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -45,6 +45,9 @@
+ #include "strata/core/kqp_cuda.hpp"
+ #include "strata/core/kqp_parallel.hpp"
+ #include "s26_tsum.cuh"
++#if defined(STRATA_VEGA20_HIP)
++#include "vega20_mmvq.hpp"
++#endif
+ #if !defined(STRATA_HIP_GFX906)
+ #include "q8_1_il.cuh"
+ #endif
+@@ -3453,6 +3456,15 @@
+     validate_pointer(x_q8_1);
+     validate_pointer(y);
+     validate_stream(stream);
++#if defined(STRATA_VEGA20_HIP)
++    if constexpr (std::is_same_v<Weight, Q80Block> && Qi == 8) {
++        if (g_multi_exact && vega20::q8_enabled(n_in, n_out, ncols)) {
++            vega20::q8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
++            launch_check();
++            return;
++        }
++    }
++#endif
+     STRATA_WAVE_MMVQ(SmallTraits<Weight, Qi>)
+     if (ncols > 1) {
+         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -661,7 +661,13 @@
+       target_link_libraries(hip_vega20_wave PRIVATE strata_hip_runtime)
+       add_test(NAME hip_vega20_wave COMMAND hip_vega20_wave)
+       list(APPEND _strata_hip_tests hip_vega20_wave)
+-      target_sources(strata_kernels PRIVATE src/kernels/cuda/vega20_native.hip src/kernels/cuda/vega20_taps.hip)
++      target_sources(strata_kernels PRIVATE src/kernels/cuda/vega20_native.hip src/kernels/cuda/vega20_taps.hip
++                     src/kernels/cuda/vega20_mmvq.hip)
++      add_executable(hip_vega20_mmvq tests/hip/vega20_mmvq.cpp)
++      target_include_directories(hip_vega20_mmvq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
++      target_link_libraries(hip_vega20_mmvq PRIVATE strata_kernels strata_hip_runtime)
++      add_test(NAME hip_vega20_mmvq COMMAND hip_vega20_mmvq)
++      list(APPEND _strata_hip_tests hip_vega20_mmvq)
+       # Explicit two-device check, not a mandatory test on a single-card machine.
+       add_executable(hip_vega20_taps tests/hip/vega20_taps.cpp)
+       target_link_libraries(hip_vega20_taps PRIVATE strata_kernels strata_hip_runtime)

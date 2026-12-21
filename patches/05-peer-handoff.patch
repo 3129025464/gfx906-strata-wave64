@@ -1,0 +1,97 @@
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -5757,6 +5757,35 @@
+         }
+     }
+ #endif
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++    // ROCclr also tries to grant access to existing allocations. Do this before
++    // the two stages create their graphs and memory pools, not after loading.
++    if (const char* p = std::getenv("STRATA_P2P_HANDOFF"); o.serve && multi_gpu && p && p[0] == '1') {
++        const auto enable = [](int reader, int owner) -> hipError_t {
++            const strata::core::OnDevice on(reader);
++            int current = -1;
++            hipError_t s = hipGetDevice(&current);
++            if (s == hipSuccess && current != reader) return hipErrorInvalidDevice;
++            if (s == hipSuccess) s = hipDeviceEnablePeerAccess(owner, 0);
++            if (s != hipSuccess) (void) hipGetLastError();
++            return s == hipErrorPeerAccessAlreadyEnabled ? hipSuccess : s;
++        };
++        int from = primary_device;
++        for (const int to : split_devs) {
++            int ab = 0, ba = 0;
++            if (from != to && hipDeviceCanAccessPeer(&ab, from, to) == hipSuccess &&
++                hipDeviceCanAccessPeer(&ba, to, from) == hipSuccess && ab && ba) {
++                const hipError_t a = enable(from, to), b = enable(to, from);
++                std::fprintf(stderr, "strata gfx906: early peer access GPU %d -> %d: %d; %d -> %d: %d\n",
++                             from, to, int(a), to, from, int(b));
++            } else {
++                (void) hipGetLastError();
++                std::fprintf(stderr, "strata gfx906: no bidirectional peer access GPU %d <-> %d\n", from, to);
++            }
++            from = to;
++        }
++    }
++#endif
+     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
+         o.prefill_own_from_auto = !o.prefill_own_keep_chunk;
+         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
+@@ -16161,6 +16190,15 @@
+                         }
+                     }
+                 }
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++                if (p2p_handoff && !split_same && dev_from != dev_to) {
++                    // Do not leak a rejected peer request to the next HIP launch.
++                    if (!p2p_allocated && hipPeekAtLastError() == hipErrorPeerAccessUnsupported)
++                        (void) hipGetLastError();
++                    std::fprintf(stderr, "strata gfx906: decode GPU %d -> %d: %s (%zu bytes)\n",
++                                 dev_from, dev_to, p2p_allocated ? "P2P VRAM" : "host fallback", hb);
++                }
++#endif
+                 if (!p2p_allocated) {
+                     float* hh = nullptr;
+                     if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -9733,7 +9733,13 @@
+             float* h = m.hand[hand_buf_];
+             const int hp = m.hand_pieces;
+             bool p2p_stage = false;
+-            if (hp == 0 && detail::mmq_tier_sort_requested() && next_->impl_ != nullptr && next_->impl_->device != m.device &&
++            bool want_peer = detail::mmq_tier_sort_requested();
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++            // The layer hand-off does not require a different expert sort order.
++            static const bool peer_handoff = strata::core::env_flag_is_1(std::getenv("STRATA_P2P_HANDOFF"));
++            want_peer = want_peer || peer_handoff;
++#endif
++            if (hp == 0 && want_peer && next_->impl_ != nullptr && next_->impl_->device != m.device &&
+                 next_->impl_->R != nullptr && T <= next_->impl_->T) {
+                 int can01 = 0, can10 = 0;
+                 if (cudaDeviceCanAccessPeer(&can01, m.device, next_->impl_->device) == cudaSuccess &&
+@@ -9750,6 +9756,10 @@
+                     p2p_stage = (pe0 == cudaSuccess || pe0 == cudaErrorPeerAccessAlreadyEnabled) &&
+                                 (pe1 == cudaSuccess || pe1 == cudaErrorPeerAccessAlreadyEnabled);
+                 }
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++                if (!p2p_stage && hipPeekAtLastError() == hipErrorPeerAccessUnsupported)
++                    (void) hipGetLastError();  // the fallback handles this error, not unrelated launch failures
++#endif
+             }
+             if (hp > 0) {
+                 // STRATA_HANDOFF_PIPE: the pieces' downloads stay queued; the host waits for the chunk's work only (the
+@@ -9803,6 +9813,12 @@
+                     err = std::string("prefill: the layer split's P2P hand-off copy: ") + cudaGetErrorString(cudaGetLastError());
+                     return false;
+                 }
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++                static std::atomic<bool> peer_reported{false};
++                if (!peer_reported.exchange(true, std::memory_order_relaxed))
++                    std::fprintf(stderr, "strata gfx906: prefill GPU %d -> %d: hipMemcpyPeerAsync queued (%zu bytes)\n",
++                                 m.device, next_->impl_->device, (size_t) T * D * 4);
++#endif
+                 next_->hand_in_ = next_->impl_->R;
+             } else {
+                 next_->hand_in_ = h;

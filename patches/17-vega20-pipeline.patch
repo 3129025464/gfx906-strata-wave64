@@ -1,0 +1,69 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -28584,6 +28584,11 @@
+                                   std::chrono::duration<double, std::milli>(Clock::now() - pl_tr0).count(), ev, seq, x0, x1);
+                     pl_trace += b;
+                 };
++                // On Vega the next round can stage a peer residual or publish the
++                // residency table synchronously. Don't stop servicing a front graph
++                // still waiting for the host, including when the last card won the race.
++                const bool pump_before_verdict = vega_mtp && mtp_first;
++                bool reject_front = false;
+                 auto pump0 = [&](PW& w) -> bool {   // w's front stage in flight
+                     if (!w.fl) return true;
+                     strata::core::Verifier& v = VF(w.fr, w);
+@@ -28591,7 +28596,7 @@
+                     // its remaining layers, so it frees stage 0 and the pool sooner (its rows are discarded and the
+                     // undo restores everything it wrote).  STRATA_PIPELINE_DOOM_SKIP=0: served in full.
+                     static const bool doom_skip = [] { const char* e = pipe_dbg_env("STRATA_PIPELINE_DOOM_SKIP"); return e == nullptr || std::atoi(e) != 0; }();
+-                    const bool skip = doom_skip && doomed && &w == &D;
++                    const bool skip = doom_skip && ((doomed && &w == &D) || (reject_front && &w == &B));
+                     if (v.service(skip ? nullptr : &drive_pool_split, SDf(w), err) < 0) return false;
+                     if (v.done(err)) {
+                         if (!v.pl_finish(nullptr, err)) return false;
+@@ -28878,6 +28883,14 @@
+                         const float* op = mtp.chain_prob();
+                         if (r == 1 && chain_kind == 2 && !early_used) {
+                             A.T = t_rule(op, 0, std::min(chain_n, S_mtp - 1));
++                            if (pump_before_verdict && lazy && chain_n < S_mtp - 1 && A.T == chain_n + 1) {
++                                // The shortened launch ended before a confidence cut.
++                                // Never publish a partial A as a complete window.
++                                if (!mtp.chain_extend(chain_n + 1, err)) return die(err);
++                                ++chain_n;
++                                ++pl_steps;
++                                continue;
++                            }
+                             for (int i = 1; i < A.T; ++i) {
+                                 A.tok[i] = oc[i - 1];
+                                 A.prob[i - 1] = op[i - 1];
+@@ -29023,6 +29036,19 @@
+                     }
+                     // ---- A's verdict
+                     if (!A.s1_done) continue;
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++                    if (pump_before_verdict && B.fl) {
++                        // Only an already disproved B may take the existing empty-plan
++                        // path. All other rows are verified normally. The usual verdict
++                        // still owns acceptance, stop limits, snapshot undo and emission.
++                        reject_front = !strata::program::vega20::possible_successor(
++                            A.T, A.tok, outp.data(), B.tok[0]);
++                        continue;
++                    }
++                    reject_front = false;
++#else
++                    (void) pump_before_verdict;
++#endif
+                     // the drafter must be idle before the next chain.  The chain needs nothing from the host, so this
+                     // wait is bounded even with B (made from its first outputs) in flight on stage 0; in practice the
+                     // chain ended long before a verdict that needs a whole stage-1 window.
+@@ -29191,6 +29217,10 @@
+                             mtp.set_source_R(V1(A).final_R(0));
+                             // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
+                             chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
++                            // A fresh chain shares GPU 0 with the verifier. Submit the
++                            // first two steps together, then demand the rest as needed.
++                            if (pump_before_verdict && lazy && req_spec_min_p > 0.0)
++                                chain_n = std::min(2, chain_n);
+                             ++pl_chains;
+                             pl_steps += chain_n;
+                             if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))

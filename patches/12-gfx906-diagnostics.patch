@@ -1,0 +1,1240 @@
+--- a/engine/include/strata/core/expert_source.hpp
++++ b/engine/include/strata/core/expert_source.hpp
+@@ -1393,5 +1393,5 @@
+     /// tier's job thread)
+     const uint8_t* blob_at(int64_t layer, int64_t expert) const;
+-    int64_t reads() const { return reads_.load(std::memory_order_relaxed); }
++    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
+     bool pinned(int64_t layer, int64_t expert) const override;
+     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
+--- a/engine/src/core/layer.cpp
++++ b/engine/src/core/layer.cpp
+@@ -577,5 +577,7 @@
+ // is what `session_token` (the uncaptured path) does and what the captured loop CANNOT, which is why the
+ // loop uses the halves separately.
+-if (!moe_route(tables, g, layer, k, b, x, stream, err, db)) return false;    return moe_finish(tables, g, layer, k, b, x, parts, out, stream, err);}
++    if (!moe_route(tables, g, layer, k, b, x, stream, err, db)) return false;
++    return moe_finish(tables, g, layer, k, b, x, parts, out, stream, err);
++}
+ // ================================ the QSA mixer ================================
+ namespace {using strata::kernels::QsaIndexerBuffers;using strata::kernels::QsaShapes;
+@@ -1706,5 +1708,7 @@
+ static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const float* src, uint64_t off,
+                       uint64_t n, void* stream);
+-bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);    const int64_t n_kv = pos + 1;    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
++bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,               const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,               std::string& err, float* dump) {    using namespace strata::kernels;    const QsaShapes s = qsa_shapes(g);    const LayerView v(tables, layer);
++    [[maybe_unused]] const int64_t n_kv = pos + 1;
++    /* P7 audit: RoPE reads cos/sin row pos_base + pos, and the table holds max_cells rows. */    if ((int64_t) pos_base + pos >= st.max_cells || pos_base < 0) {        err = "qsa_layer: position " + std::to_string((long long) pos_base + pos) + " is outside the RoPE table (" + std::to_string((long long) st.max_cells) + " rows)";        return false;    }    const int64_t cap = qsa_selection_width(kTopkMaxCells, s);
+ const auto normalize_rotate = [&](float* data, const WeightRef* norm, int rows, int cols) {
+     try {
+@@ -1783,5 +1787,6 @@
+ // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
+ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
+-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
++    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
++    dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+ // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
+@@ -2075,5 +2080,5 @@
+             pending_ffn = false;
+         }
+-        const int64_t hcd = strata::kernels::NG_HC_DIM;
++        [[maybe_unused]] const int64_t hcd = strata::kernels::NG_HC_DIM;
+         strata::kernels::PleOut po;
+         // Exports must not alias the block's internal workspace. The previous diagnostic views used a
+@@ -2225,4 +2230,7 @@
+ // which holds for `session_token`, where the caller supplies them, and does NOT hold for a host loop that
+ // has only just seen the router.  That is why the captured path calls the halves separately.
+-if (!block_layer_pre(tables, g, layer, pos, pos_base, gb, qst, qb, mb, k, bb, stream, err, db, ple))        return false;    return block_layer_post(tables, g, layer, k, mb, bb, parts, stream, err);}}
++    if (!block_layer_pre(tables, g, layer, pos, pos_base, gb, qst, qb, mb, k, bb, stream, err, db, ple)) return false;
++    return block_layer_post(tables, g, layer, k, mb, bb, parts, stream, err);
++}
++}
+ // namespace strata::core
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -2124,5 +2124,5 @@
+         }
+         g_mp.stamp(14, cs);
+-        float* const r_dst = pre_next_forked ? nullptr : Rin_;
++        [[maybe_unused]] float* const r_dst = pre_next_forked ? nullptr : Rin_;
+         if (coupled_rec_) {
+             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
+--- a/engine/src/core/peer_experts.cpp
++++ b/engine/src/core/peer_experts.cpp
+@@ -63,5 +63,5 @@
+ /// cudaDeviceEnablePeerAccess + cudaMemcpyPeer can fault GPU 1's CUDA context (unspecified launch failure)
+ /// or stall at ~98 ms per copy. Skipping P2P upfront avoids poisoning the device and uses fast portable host staging.
+-bool p2p_topology_safe(int dev0, int dev1) {
++bool p2p_topology_safe(int dev0 [[maybe_unused]], int dev1 [[maybe_unused]]) {
+     if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && np[0] != '\0' && std::atoi(np) == 0) return true;
+ #if !defined(STRATA_USE_HIP)
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -479,5 +479,5 @@
+ // STRATA_BATCH_ATTN_ROWS=1 / STRATA_BATCH_GDN_GROUPS=1 (opt-in, #2234): see record_window and capture_commit_batch.  Read at the
+ // first use, like the switches above (main() sets platform defaults after the namespace-scope constants are initialised).
+-bool env_nonzero(const char* name) {
++[[maybe_unused]] bool env_nonzero(const char* name) {
+     const char* v = std::getenv(name);
+     return v != nullptr && std::atoi(v) != 0;
+@@ -506,5 +506,5 @@
+ #define g_batch_attn_rows (batch_attn_rows_on())
+ #define g_batch_gdn_groups (batch_gdn_groups_on())
+-bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
++[[maybe_unused]] bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
+ 
+ // every row of a batch window is another slot's (no slot has proposal rows)
+@@ -586,5 +586,5 @@
+ // off / on (HIP builds; a CUDA build never fuses).
+ // the Turing series (STRATA_SM75_PERF=1, sm75_series.hpp) defaults of the CUDA build's switches below, read per device
+-bool device_is_sm75() {
++[[maybe_unused]] bool device_is_sm75() {
+ #if defined(STRATA_USE_HIP)
+     return false;
+--- a/engine/src/kernels/cpu/pool.cpp
++++ b/engine/src/kernels/cpu/pool.cpp
+@@ -837,5 +837,5 @@
+         while (const dirent* de = readdir(d)) {
+             if (de->d_name[0] == '.') continue;
+-            char path[96], line[512] = {0}, wchan[64] = {0};
++            char path[sizeof(de->d_name) + sizeof("/proc/self/task//wchan")], line[512] = {0}, wchan[64] = {0};
+             std::snprintf(path, sizeof path, "/proc/self/task/%s/stat", de->d_name);
+             if (std::FILE* sf = std::fopen(path, "r")) { if (!std::fgets(line, sizeof line, sf)) line[0] = 0; std::fclose(sf); }
+--- a/engine/src/kernels/cuda/dense_i8_tc.cu
++++ b/engine/src/kernels/cuda/dense_i8_tc.cu
+@@ -68,16 +68,16 @@
+ // Standard IQ4_NL / IQ4_XS non-linear int8 codebook packed as 4 little-endian uint32 immediates:
+ //   {-127, -104, -83, -65}, {-49, -35, -22, -10}, {1, 13, 25, 38}, {53, 69, 89, 113}
+-constexpr uint32_t kIq4NlW0 = 0xBFAD9881u;
+-constexpr uint32_t kIq4NlW1 = 0xF6EADDCFu;
+-constexpr uint32_t kIq4NlW2 = 0x26190D01u;
+-constexpr uint32_t kIq4NlW3 = 0x71594535u;
++[[maybe_unused]] constexpr uint32_t kIq4NlW0 = 0xBFAD9881u;
++[[maybe_unused]] constexpr uint32_t kIq4NlW1 = 0xF6EADDCFu;
++[[maybe_unused]] constexpr uint32_t kIq4NlW2 = 0x26190D01u;
++[[maybe_unused]] constexpr uint32_t kIq4NlW3 = 0x71594535u;
+ 
+ // Unaligned-safe 32-bit load from 2-byte-aligned GGUF blocks (Q8_0=34B, Q3_K=110B, Q6_K=210B, IQ3_XXS=98B, IQ4_NL=18B, IQ3_S=110B, IQ4_XS=136B).
+-__device__ __forceinline__ uint32_t ld32_b2(const uint8_t* p) {
++[[maybe_unused]] __device__ __forceinline__ uint32_t ld32_b2(const uint8_t* p) {
+     const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+     return (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+ }
+ 
+-__device__ __forceinline__ float ld_fp16_b2(const uint8_t* p) {
++[[maybe_unused]] __device__ __forceinline__ float ld_fp16_b2(const uint8_t* p) {
+     const uint16_t bits = __ldg(reinterpret_cast<const uint16_t*>(p));
+     return __half2float(__ushort_as_half(bits));
+@@ -86,5 +86,5 @@
+ // Fast 16-entry signed int8 LUT: maps 4 low nibbles -> .x and 4 high nibbles -> .y.
+ #if defined(__HIPCC__)
+-__device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
++[[maybe_unused]] __device__ __forceinline__ uint2 iq4nl_lut8(uint32_t q4_bytes) {
+ #if defined(__HIP_DEVICE_COMPILE__)
+     // Fast 6-inst AMDGPU v_perm_b32 16-entry LUT (bit-identical to native_mmvq.cu:480).
+@@ -126,5 +126,5 @@
+ 
+ // Expand 4 sign bits (low nibble of n) into per-byte 0x00 / 0xFF mask, then negate masked positive grid bytes.
+-__device__ __forceinline__ uint32_t apply_sign_nib4(uint32_t g, uint32_t n) {
++[[maybe_unused]] __device__ __forceinline__ uint32_t apply_sign_nib4(uint32_t g, uint32_t n) {
+     const uint32_t b = ((n & 0xFu) * 0x00204081u) & 0x01010101u;
+     const uint32_t m = (b << 8) - b;
+@@ -133,5 +133,5 @@
+ 
+ // Decode Q3_K signed 6-bit scale (us - 32) at sub-block index is in 0..15.
+-__device__ __forceinline__ int decode_q3k_scale(const uint8_t* scales, int is) {
++[[maybe_unused]] __device__ __forceinline__ int decode_q3k_scale(const uint8_t* scales, int is) {
+     const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
+                    is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
+@@ -142,5 +142,5 @@
+ 
+ // Decode Q4_K / Q5_K 6-bit scale and min for sub-block sb in 0..7.
+-__device__ __forceinline__ void decode_k4_scale_min(const uint8_t* scales, int sb, float& sc, float& mn) {
++[[maybe_unused]] __device__ __forceinline__ void decode_k4_scale_min(const uint8_t* scales, int sb, float& sc, float& mn) {
+     uint8_t s, m;
+     if (sb < 4) {
+@@ -199,5 +199,5 @@
+ 
+ // ---- FP16 -> block_q8_1 quantizer for prefill activations (1 warp = 32 elements = 1 block_q8_1) ----
+-__global__ void quantize_f16_to_q8_1_kernel(const uint16_t* __restrict__ x_f16, Q81Block* __restrict__ out,
++[[maybe_unused]] __global__ void quantize_f16_to_q8_1_kernel(const uint16_t* __restrict__ x_f16, Q81Block* __restrict__ out,
+                                             int64_t total_blocks) {
+     const int lane = threadIdx.x & 31;
+@@ -687,5 +687,5 @@
+ }
+ 
+-__device__ __forceinline__ size_t row_bytes_of(int ggml_type, int n_in) {
++[[maybe_unused]] __device__ __forceinline__ size_t row_bytes_of(int ggml_type, int n_in) {
+     switch (ggml_type) {
+         case kTypeQ8_0: return (size_t) (n_in / 32) * 34u;
+@@ -775,10 +775,10 @@
+ 
+ // Fast shared-memory byte/half/u32 readers for staged rows in s_w (already 4-byte aligned at row start!).
+-__device__ __forceinline__ uint32_t smem_ld32_b2(const uint8_t* p) {
++[[maybe_unused]] __device__ __forceinline__ uint32_t smem_ld32_b2(const uint8_t* p) {
+     const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+     return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
+ }
+ 
+-__device__ __forceinline__ float smem_ld_fp16_b2(const uint8_t* p) {
++[[maybe_unused]] __device__ __forceinline__ float smem_ld_fp16_b2(const uint8_t* p) {
+     return __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(p)));
+ }
+@@ -2059,5 +2059,5 @@
+ }
+ 
+-int current_cc() {
++[[maybe_unused]] int current_cc() {
+ #if defined(__HIPCC__)
+     return 0;
+@@ -4778,5 +4778,5 @@
+ // ---- BM=32 Coalesced uint4 SMEM-staged Q8_0 INT8 TC Kernel for n_out >= 4096, T = 33..64 ----
+ // Halves X (s_xq) traffic & CTAs vs BM=16: 8 warps = 2 row-halves (RM=2) x 2 token-halves (TW=2) x 2 K-slices (KW=2).
+-__global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_bm32_kernel(
++[[maybe_unused]] __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_bm32_kernel(
+     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
+     int n_in, int n_out, int T) {
+@@ -5304,5 +5304,5 @@
+ }
+ 
+-static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
++[[maybe_unused]] static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
+ #if !defined(__HIPCC__)
+     static const int env_mode = [] {
+--- a/engine/src/kernels/cuda/dense_q6k_cpasync.cuh
++++ b/engine/src/kernels/cuda/dense_q6k_cpasync.cuh
+@@ -448,5 +448,5 @@
+ // Transposed __half s_dx[8][64] (1,024 B) enables 4B-aligned half2 broadcast loads (1 LDS.32 for dx0+dx1!).
+ // Total static SMEM = 14336 + 16384 + 1024 = 31,744 B (+1024 runtime = 32,768 B EXACT <= 32 KiB -> 0 SMEM cliff!).
+-__global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
++[[maybe_unused]] __global__ void __launch_bounds__(256, 2) dense_i8_tc_q6k_bm64_cpasync_kernel(
+     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
+     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+@@ -648,5 +648,5 @@
+ }
+ 
+-static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in) {
++[[maybe_unused]] static int dense_i8_tc_q6k_cpasync_mode(const void* w, const void* xq, int64_t n_in) {
+ #if !defined(__HIPCC__)
+     static const int mode = [] {
+--- a/engine/src/kernels/cuda/dflash2.cu
++++ b/engine/src/kernels/cuda/dflash2.cu
+@@ -375,5 +375,5 @@
+ typedef _Float16 df2_h16 __attribute__((ext_vector_type(16)));
+ typedef float df2_f8 __attribute__((ext_vector_type(8)));
+-__device__ __forceinline__ df2_f8 df2_wmma_f16(df2_h16 a, df2_h16 b, df2_f8 c) {
++[[maybe_unused]] __device__ __forceinline__ df2_f8 df2_wmma_f16(df2_h16 a, df2_h16 b, df2_f8 c) {
+ #if STRATA_DF2_WMMA_GFX11
+     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+@@ -384,5 +384,5 @@
+ #endif
+ }
+-__device__ __forceinline__ df2_h16 df2_ld_h16(const _Float16* p) {
++[[maybe_unused]] __device__ __forceinline__ df2_h16 df2_ld_h16(const _Float16* p) {
+     const uint4 a = *reinterpret_cast<const uint4*>(p);
+     const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
+@@ -391,7 +391,7 @@
+ }
+ 
+-constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
+-constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
+-constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
++[[maybe_unused]] constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
++[[maybe_unused]] constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
++[[maybe_unused]] constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
+ 
+ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
+@@ -566,5 +566,5 @@
+ 
+ typedef _Float16 df2_h8 __attribute__((ext_vector_type(8)));
+-__device__ __forceinline__ df2_f8 df2_wmma_f16_g12(df2_h8 a, df2_h8 b, df2_f8 c) {
++[[maybe_unused]] __device__ __forceinline__ df2_f8 df2_wmma_f16_g12(df2_h8 a, df2_h8 b, df2_f8 c) {
+ #if STRATA_DF2_WMMA_GFX12
+     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+@@ -575,5 +575,5 @@
+ #endif
+ }
+-__device__ __forceinline__ df2_h8 df2_ld_h8(const _Float16* p) {
++[[maybe_unused]] __device__ __forceinline__ df2_h8 df2_ld_h8(const _Float16* p) {
+     return *reinterpret_cast<const df2_h8*>(p);
+ }
+@@ -2549,5 +2549,5 @@
+ 
+ // BF16 KV ring write: bit-exact round-to-nearest-even bf16 matching attn_part_tc_kernel's conversion, halving KV ring traffic.
+-__device__ __forceinline__ uint16_t df2_f32_to_bf16_rn_hip(float v) {
++[[maybe_unused]] __device__ __forceinline__ uint16_t df2_f32_to_bf16_rn_hip(float v) {
+     const uint32_t u = __float_as_uint(v);
+     if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+@@ -3225,5 +3225,5 @@
+ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+-                        const int64_t* tag, const int32_t* epoch, bool causal, int max_chunks) {
++                        const int64_t* tag, const int32_t* epoch, bool causal, int max_chunks [[maybe_unused]]) {
+ #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+     int dev = 0;
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -782,5 +782,5 @@
+ #endif
+ }
+-constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per lane in one stream's slice (10)
++[[maybe_unused]] constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per lane in one stream's slice (10)
+ 
+ // PF (BW-DENSE, bitwise the PF = 0 kernel): bit 0 issues the staging's loads (R, bo, w_norm of every token) before using any
+@@ -1323,5 +1323,5 @@
+ 
+ // `dot8` with its 8 activations as two float4: the same eight fmaf in the same order
+-__device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const float4 x1) {
++[[maybe_unused]] __device__ __forceinline__ float dot8v(const uint4 w, const float4 x0, const float4 x1) {
+     float acc = 0.0f;
+     acc = fmaf(__uint_as_float(w.x << 16), x0.x, acc);
+@@ -1421,5 +1421,5 @@
+ 
+ // the current device is Volta (sm_70): the fast norm/up is its default
+-bool cur_dev_volta() {
++[[maybe_unused]] bool cur_dev_volta() {
+ #if defined(__HIPCC__)
+     return false;
+@@ -2216,5 +2216,5 @@
+ __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return __ldg(reinterpret_cast<const uint16_t*>(p)); }
+ #endif
+-__device__ __forceinline__ uint32_t q8_smem_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
++[[maybe_unused]] __device__ __forceinline__ uint32_t q8_smem_ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+ __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
+ __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
+@@ -2225,5 +2225,5 @@
+ // Locked FP32 sum-of-squares contraction order matching gr_down_q8_fast_kernel's reference NVVM order:
+ // prevents CUDA 13.x / cross-toolkit FMA re-association drift (1-2 ULP) in RMS norm rs[c].
+-__device__ __forceinline__ float gr_ssp4_locked(float4 r) {
++[[maybe_unused]] __device__ __forceinline__ float gr_ssp4_locked(float4 r) {
+ #if defined(__HIPCC__)
+     return fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.x, r.x, r.y * r.y)));
+@@ -3031,5 +3031,5 @@
+     }
+     __syncthreads();
+-#pragma unroll(PF ? RPW8 : 2)
++#pragma unroll PF ? RPW8 : 2
+     for (int qq = 0; qq < RPW8; ++qq) {
+         const int r = warp + qq * WARPS;
+@@ -5804,5 +5804,5 @@
+         return (x == 16 || x == 8 || x == 4 || x == 2) ? x : 0;
+     }();
+-    static const int up_mode = [] {
++    [[maybe_unused]] static const int up_mode = [] {
+         const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
+         return (v && std::atoi(v) == 2) ? 2 : 1;
+@@ -11135,5 +11135,7 @@
+     const bool inj = a0.w_inject != nullptr;
+     const int nrows = inj ? NR : LR;
++#if !defined(STRATA_VEGA20_HIP)  // Wave64: let the compiler choose for this dynamic loop.
+ #pragma unroll 3
++#endif
+     for (int r = hw; r < nrows; r += 16) {
+         const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * D : a0.w_inject + (size_t) (r - LR) * D;
+--- a/engine/src/kernels/cuda/gdn.cu
++++ b/engine/src/kernels/cuda/gdn.cu
+@@ -34,5 +34,5 @@
+ 
+ /// ggml_compute_softplus_f32: log1p(exp(x)), with the large-x branch that avoids overflow.
+-__device__ __forceinline__ float softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
++[[maybe_unused]] __device__ __forceinline__ float softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+ __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+ 
+--- a/engine/src/kernels/cuda/gr.cu
++++ b/engine/src/kernels/cuda/gr.cu
+@@ -94,5 +94,5 @@
+     __syncthreads();
+     const int nw = ((int) blockDim.x + 31) >> 5;
+-    v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0f;
++    v = (static_cast<int>(threadIdx.x) < nw) ? scratch[threadIdx.x] : 0.0f;
+     if (warp == 0) v = warp_sumf(v);
+     if (threadIdx.x == 0) scratch[0] = v;
+@@ -110,5 +110,5 @@
+ /// thread, and a later call reuses the same array.  Without a barrier on entry a fast thread can overwrite
+ /// `scratch[0]` before a slow one has read the previous result - a race that is invisible in most runs.
+-__device__ double block_sum(double v, double* scratch) {
++[[maybe_unused]] __device__ double block_sum(double v, double* scratch) {
+     __syncthreads();
+     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+@@ -117,5 +117,5 @@
+     __syncthreads();
+     const int nw = ((int) blockDim.x + 31) >> 5;
+-    v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0;
++    v = (static_cast<int>(threadIdx.x) < nw) ? scratch[threadIdx.x] : 0.0;
+     if (warp == 0) v = warp_sum(v);
+     if (threadIdx.x == 0) scratch[0] = v;
+--- a/engine/src/kernels/cuda/i8_expert.cuh
++++ b/engine/src/kernels/cuda/i8_expert.cuh
+@@ -942,5 +942,5 @@
+ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
+-           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect) {
++           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L, int bisect [[maybe_unused]]) {
+     using SM = I8BSmem<T>;
+     extern __shared__ uint4 i8_dyn[];
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -2328,4 +2328,5 @@
+     }
+ }
++#if !STRATA_IQ_PACKED
+ __device__ __forceinline__ void stage_iq3s_masks(uint32_t* s_buf, int tid, int nthreads) {
+     for (int u = tid; u < 256; u += nthreads) {
+@@ -2340,4 +2341,5 @@
+     }
+ }
++#endif
+ 
+ template<int N>
+@@ -2518,5 +2520,5 @@
+                                                               float* __restrict__ gate, float* __restrict__ up) {
+     const int ng = *n_groups;
+-    if (blockIdx.y >= ng) return;
++    if (static_cast<int>(blockIdx.y) >= ng) return;
+     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+     const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
+@@ -2846,5 +2848,5 @@
+                                                                 float* __restrict__ out) {
+     const int ng = *n_groups;
+-    if (blockIdx.y >= ng) return;
++    if (static_cast<int>(blockIdx.y) >= ng) return;
+     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
+     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
+@@ -3248,5 +3250,9 @@
+ // is one too, so a pass is whole or absent for the entire block).  Group stride as native_gu_multi_kernel.
+ template<int TG, int R, int MINB>
+-#if defined(__HIPCC__)
++#if defined(STRATA_VEGA20_HIP)
++// Four 64-lane waves per workgroup. The RDNA minimum of 4/8 waves per EU
++// cannot be met with this kernel's VGPR/LDS footprint on gfx906.
++__global__ void __launch_bounds__(256) expdec_gu_kernel(
++#elif defined(__HIPCC__)
+ __global__ void __launch_bounds__(256, MINB * 2) expdec_gu_kernel(
+ #else
+@@ -3260,5 +3266,5 @@
+                                                                             float* __restrict__ gate, float* __restrict__ up, int rb) {
+     const int ng = *n_groups;
+-    if (blockIdx.y >= ng) return;
++    if (static_cast<int>(blockIdx.y) >= ng) return;
+     STRATA_SHARED_ALIGN16(int4, s_u, ED_NC * 2 * ED_XB);
+     __shared__ float s_ds[ED_NC * ED_XB];
+@@ -3314,5 +3320,5 @@
+     using F = Fmt<20>;
+     using S = Split<20>;
+-    auto term = [&](int k, int r, int c, const typename S::W& w) -> float {
++    auto term = [&](int k, int r [[maybe_unused]], int c, const typename S::W& w) -> float {
+         const int kbx = k / F::ipb, par = k & 1;
+         const int2 p0 = s_p[(c * ED_HB + kbx) * 4 + par], p1 = s_p[(c * ED_HB + kbx) * 4 + 2 + par];
+@@ -3445,5 +3451,5 @@
+                                                                               float* __restrict__ out, int rb) {
+     const int ng = *n_groups;
+-    if (blockIdx.y >= ng) return;
++    if (static_cast<int>(blockIdx.y) >= ng) return;
+     constexpr int LANES = TD == 20 ? 8 : 16;
+     constexpr int RPP = (256 / LANES) * R;   // rows per pass
+@@ -8958,6 +8964,6 @@
+     NativeExpertLayout L,
+     float* __restrict__ out,
+-    const int32_t* __restrict__ ent_tok = nullptr,
+-    const float* __restrict__ ent_w = nullptr) {
++    const int32_t* __restrict__ ent_tok [[maybe_unused]] = nullptr,
++    const float* __restrict__ ent_w [[maybe_unused]] = nullptr) {
+ #if R97_MOE_HAS_WMMA
+     const int g = (int) blockIdx.y;
+@@ -9412,5 +9418,8 @@
+                 } else
+ #endif
+-                native_gu_fused_kernel<16, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                {
++                    native_gu_fused_kernel<16, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                }
++                break;
+             case 17:
+ #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+@@ -9419,5 +9428,8 @@
+                 } else
+ #endif
+-                native_gu_fused_kernel<17, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                {
++                    native_gu_fused_kernel<17, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                }
++                break;
+             case 18:
+ #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+@@ -9426,5 +9438,8 @@
+                 } else
+ #endif
+-                native_gu_fused_kernel<18, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                {
++                    native_gu_fused_kernel<18, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                }
++                break;
+             case 21:
+ #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+@@ -9443,5 +9458,8 @@
+                 } else
+ #endif
+-                native_gu_fused_kernel<21, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                {
++                    native_gu_fused_kernel<21, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                }
++                break;
+             case 22: native_gu_fused_kernel<22, 256, false, false, true, 8><<<gl, 256, sh8, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+             default: break;
+@@ -9471,5 +9489,8 @@
+                 } else
+ #endif
+-                native_gu_fused_kernel<21, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
++                {
++                    native_gu_fused_kernel<21, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++                }
++                break;
+             case 23: native_gu_fused_kernel<23, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+             case 29: native_gu_fused_kernel<29, 256, false, false, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+--- a/engine/src/kernels/cuda/kv_stream.cu
++++ b/engine/src/kernels/cuda/kv_stream.cu
+@@ -136,5 +136,5 @@
+             m.miss_slot[got + rank] = j;
+             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
+-        } else if (threadIdx.x < cut && !mine) {
++        } else if (static_cast<int>(threadIdx.x) < cut && !mine) {
+             m.slot_ref[j] = 0;
+         }
+@@ -513,5 +513,5 @@
+             m.miss_slot[got + rank] = j;
+             m.slot_stamp[j] = epoch;
+-        } else if (threadIdx.x < cut && !mine) {
++        } else if (static_cast<int>(threadIdx.x) < cut && !mine) {
+             m.slot_ref[j] = 0;
+         }
+--- a/engine/src/kernels/cuda/megakernel_gdn.cu
++++ b/engine/src/kernels/cuda/megakernel_gdn.cu
+@@ -80,5 +80,5 @@
+ }
+ 
+-__device__ __forceinline__ void quant_body(const float* __restrict__ x, Q81Block* __restrict__ y, int n_in, int vb, int vtid) {
++[[maybe_unused]] __device__ __forceinline__ void quant_body(const float* __restrict__ x, Q81Block* __restrict__ y, int n_in, int vb, int vtid) {
+     const int i = vb * QUANT_THREADS + vtid;
+     if (i >= n_in) return;
+@@ -171,5 +171,5 @@
+ }
+ 
+-__device__ __forceinline__ void conv_body(float* part, int bx, int by, const float* hist, const float* __restrict__ qkv,
++[[maybe_unused]] __device__ __forceinline__ void conv_body(float* part, int bx, int by, const float* hist, const float* __restrict__ qkv,
+                                           const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads, float eps,
+                                           int vtid) {
+@@ -271,5 +271,5 @@
+ };
+ 
+-__device__ __forceinline__ void step_body(StepShared& sh, int head, const float* __restrict__ state,
++[[maybe_unused]] __device__ __forceinline__ void step_body(StepShared& sh, int head, const float* __restrict__ state,
+                                           const float* __restrict__ hbuf, int C, const float* __restrict__ gate,
+                                           const float* __restrict__ beta, const float* __restrict__ z,
+--- a/engine/src/kernels/cuda/native_bf16.cu
++++ b/engine/src/kernels/cuda/native_bf16.cu
+@@ -408,5 +408,5 @@
+ // BW-DENSE STRATA_SMALL_UNR bit 0: see bf16_f32_mmvf_multi_kernel (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+ int mmvf_fast_bit() {
+-    static int per_dev[64];   // 0 unknown, else bit + 1
++    [[maybe_unused]] static int per_dev[64];   // 0 unknown, else bit + 1
+     const char* e = std::getenv("STRATA_SMALL_UNR");
+     if (e != nullptr) return std::atoi(e) & 1;
+@@ -2009,5 +2009,5 @@
+ #endif
+ 
+-static bool bf16_kqp_exact() {
++[[maybe_unused]] static bool bf16_kqp_exact() {
+ #if defined(__HIPCC__)
+     return false;
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -313,5 +313,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -379,5 +379,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -475,5 +475,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -568,5 +568,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -665,5 +665,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -805,5 +805,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -916,5 +916,5 @@
+         for (int l = 0; l < WARPS - 1; ++l) tmp[i] += partial[l][i][threadIdx.x];
+         tmp[i] = warp_sum(tmp[i]);
+-        if (threadIdx.x == i && row0 + i < n_out) y[row0 + i] = tmp[i];
++        if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[row0 + i] = tmp[i];
+     }
+ }
+@@ -1378,5 +1378,5 @@
+             for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+             tmp[j][i] = warp_sum(tmp[j][i]);
+-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
++            if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+         }
+     }
+@@ -1593,5 +1593,5 @@
+             for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+             tmp[j][i] = warp_sum(tmp[j][i]);
+-            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
++            if (static_cast<int>(threadIdx.x) == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+         }
+     }
+@@ -1802,5 +1802,5 @@
+     using Block = Q6KBlock;
+     static constexpr int DIV = Q6KTraits::DIV, T = Q6KTraits::T, KBY = Q6KTraits::KBY, BPI = Q6KTraits::BPI;
+-    static constexpr int LDS_CHUNK = 16;
++    [[maybe_unused]] static constexpr int LDS_CHUNK = 16;
+     __device__ static int kqs(int tid) { return Q6KTraits::kqs(tid); }
+     struct W { int vi0, vi1, sc0, sc1; float d; int bq8_offset; };
+@@ -1838,5 +1838,5 @@
+     using Block = Q5KBlock;
+     static constexpr int DIV = Q5KTraits::DIV, T = Q5KTraits::T, KBY = Q5KTraits::KBY, BPI = Q5KTraits::BPI;
+-    static constexpr int LDS_CHUNK = 8;
++    [[maybe_unused]] static constexpr int LDS_CHUNK = 8;
+     __device__ static int kqs(int tid) { return Q5KTraits::kqs(tid); }
+     struct W { int v0[2], v1[2]; uint8_t sc[2], m[2]; half2 dm; int bq8_offset; };
+@@ -1877,5 +1877,5 @@
+     using Block = Q4KBlock;
+     static constexpr int DIV = Q4KTraits::DIV, T = Q4KTraits::T, KBY = Q4KTraits::KBY, BPI = Q4KTraits::BPI;
+-    static constexpr int LDS_CHUNK = 8;
++    [[maybe_unused]] static constexpr int LDS_CHUNK = 8;
+     __device__ static int kqs(int tid) { return Q4KTraits::kqs(tid); }
+     struct W { int v0[2], v1[2]; uint8_t sc[2], m[2]; half2 dm; int bq8_offset; };
+@@ -2983,5 +2983,5 @@
+     __device__ static int xp(int iqs) { return iqs % 8; }
+     template <int NC, bool FAST, class X>
+-    __device__ static void applyr(const WR& r, const X& x, const int* qb, const float* db, int kby, int iqs, float (&out)[NC]) {
++    __device__ static void applyr(const WR& r, const X& x, const int* qb, const float* db, int kby [[maybe_unused]], int iqs, float (&out)[NC]) {
+         const int vh = r.vh >> (2 * ((iqs % 16) / 8));
+         int u[2][NC];
+@@ -3528,5 +3528,5 @@
+ #endif
+ }
+-int q8_inplace_min_out() {
++[[maybe_unused]] int q8_inplace_min_out() {
+     static const int v = [] {
+         const char* e = std::getenv("STRATA_Q8_INPLACE_MIN_OUT");
+@@ -4606,5 +4606,5 @@
+         }
+ }
+-bool q2_0_warp_rows_on() {
++[[maybe_unused]] bool q2_0_warp_rows_on() {
+     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
+     static const int env = [] { const char* v = std::getenv("STRATA_Q2_WARP"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+@@ -5664,13 +5664,13 @@
+ // above; Turing keeps native_mmvq's kernels unless STRATA_SM75_PERF=1 (kIlRows_75)
+ // Volta (PR 1401): opt-in with STRATA_SM70_TABLE=1 until the author confirms on a V100 with the final code
+-bool sm70_opt_in() { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
++[[maybe_unused]] bool sm70_opt_in() { const char* v = std::getenv("STRATA_SM70_TABLE"); return v != nullptr && std::atoi(v) != 0; }
+ // Pascal (sm_60, GP100): the same interleaved kernels (bitwise equal to native_mmvq's, mmvq_il_parity), its own table
+ // kIlRows_60.  STRATA_SM60_TABLE=0 keeps native_mmvq's kernels on a P100; any other value (or unset) uses the table.
+ // STRATA_SM75_IL=0 / 1 forces the table off / on; unset it follows STRATA_SM75_PERF=1 (Turing only)
+-bool sm75_il_on(int major, int minor) { return strata::sm75_switch("STRATA_SM75_IL", major, minor); }
+-bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
++[[maybe_unused]] bool sm75_il_on(int major, int minor) { return strata::sm75_switch("STRATA_SM75_IL", major, minor); }
++[[maybe_unused]] bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+ // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
+ // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
+-bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
++[[maybe_unused]] bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+ bool il_arch_ok() {
+ #if defined(__HIPCC__)
+--- a/engine/src/kernels/cuda/native_qsa_indexer.cu
++++ b/engine/src/kernels/cuda/native_qsa_indexer.cu
+@@ -239,5 +239,5 @@
+ }
+ template <bool TAB>
+-__global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t p0, int pos_base,
++__global__ void append_blocks(const float* __restrict__ raw, int64_t n [[maybe_unused]], int64_t p0, int pos_base,
+                               const float* __restrict__ gamma, float epsilon, const float* __restrict__ tail,
+                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+--- a/engine/src/kernels/cuda/native_qsa_score.cu
++++ b/engine/src/kernels/cuda/native_qsa_score.cu
+@@ -30,5 +30,5 @@
+ namespace {
+ std::atomic<bool> enabled{false};
+-constexpr int D=128, HEADS=4, R=4, ROWS=32, WARPS=2, STRIDE=36, COMBINE=68;
++[[maybe_unused]] constexpr int D=128, HEADS=4, R=4, ROWS=32, WARPS=2, STRIDE=36, COMBINE=68;
+ static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && HEADS == strata::core::kCompiledGeometry.idx_q_heads && R == strata::core::kCompiledGeometry.idx_block,
+               "native_qsa_score is compiled for core/geometry.hpp");
+--- a/engine/src/kernels/cuda/native_rope.cu
++++ b/engine/src/kernels/cuda/native_rope.cu
+@@ -115,5 +115,7 @@
+         }
+         float bs = b * s;
++#if !defined(__HIP_DEVICE_COMPILE__)
+         float bc = b * c;
++#endif
+ #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+         asm volatile("mov.f32 %0, %1;" : "=f"(bs) : "f"(bs));
+--- a/engine/src/kernels/cuda/ple.cu
++++ b/engine/src/kernels/cuda/ple.cu
+@@ -83,5 +83,5 @@
+     __syncthreads();
+     const int nw = ((int) blockDim.x + 31) >> 5;
+-    v = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0;
++    v = (static_cast<int>(threadIdx.x) < nw) ? scratch[threadIdx.x] : 0.0;
+     if (warp == 0)
+         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+@@ -378,5 +378,5 @@
+                          const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
+     if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
+-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
++    [[maybe_unused]] const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
+     float* d_scratch = (float*) scratch;
+     float* d_key = d_scratch;
+--- a/engine/src/kernels/cuda/qsa_prompt_attn.cu
++++ b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+@@ -85,5 +85,5 @@
+ // products then add into the same FP32 C registers in the order hi-part-0, hi-part-1, which is the order the k16
+ // instruction accumulates in as well - but the sum now rounds twice, so the two paths do not agree bit for bit.
+-__device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
++__device__ __forceinline__ void mma16816(float* c [[maybe_unused]], const uint32_t* a [[maybe_unused]], const uint32_t* b [[maybe_unused]]) {
+ #if !STRATA_PA_SM80 && (defined(__HIPCC__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750)
+     __trap();   // AMD and pre-Turing builds: no mma.sync (the host keeps the old kernel there)
+@@ -125,5 +125,5 @@
+ // KV_MODE 5 (`--kv fp8`, kv_fp8.hpp; lane Q4-KV): mode 0's shared-memory layout (fp16 K and V rows, scales 1) filled at the gather
+ // from E4M3 bytes x the group's fp16 scale; everything after the gather is mode 0's.
+-__device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_t* scale, long long r, int pc) {
++[[maybe_unused]] __device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_t* scale, long long r, int pc) {
+     const uint2 raw = __ldg(reinterpret_cast<const uint2*>(codes + r * HD) + pc);
+     const float sc = __half2float(__ushort_as_half(__ldg(scale + r * (HD / KV_Q8_GROUP) + (pc * 8) / KV_Q8_GROUP)));
+@@ -208,5 +208,5 @@
+     constexpr int KP = HD / 16;                               // 16-byte pieces per int8 row
+     constexpr int PPT = PREFETCH ? CH * KP / THREADS : 1;     // pieces per thread
+-    static_assert(!PREFETCH || (CH * KP) % THREADS == 0 && CH * 4 == THREADS, "prefetch layout");
++    static_assert(!PREFETCH || ((CH * KP) % THREADS == 0 && CH * 4 == THREADS), "prefetch layout");
+     uint4 pk[PPT], pv[PPT];
+     float pa = 0.0f, pb = 0.0f;
+@@ -849,5 +849,5 @@
+ 
+ #undef PA2_PART
+-__global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const float* __restrict__ q, QsaAttnPools p,
++[[maybe_unused]] __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const float* __restrict__ q, QsaAttnPools p,
+                                                                  const int32_t* __restrict__ ids,
+                                                                  const int32_t* __restrict__ steps, int n_kv_heads,
+@@ -1077,5 +1077,5 @@
+ // the splits of each (query, head) merged with the log-sum-exp rescale (base 2, as the kernel's online softmax), in
+ // split order; a block per (query, head), a thread per dimension
+-__global__ void __launch_bounds__(HD) decode_attn_merge_kernel(const float* part_, int n_head, int nsp,
++[[maybe_unused]] __global__ void __launch_bounds__(HD) decode_attn_merge_kernel(const float* part_, int n_head, int nsp,
+                                                                float* attn_) {
+     const float* STRATA_PDL_RESTRICT part = part_;
+@@ -1105,5 +1105,5 @@
+ // Fused split-K merge + QSA output gate + warp-local Q8_1 quantization directly into xq_out (eliminates separate
+ // native_qsa_gate_apply + native_quantize_q8_1 launches and FP32 attn_/attn32_ traffic).
+-__global__ void __launch_bounds__(HD) decode_attn_merge_gated_q8_kernel(const float* part_, int n_head, int nsp,
++[[maybe_unused]] __global__ void __launch_bounds__(HD) decode_attn_merge_gated_q8_kernel(const float* part_, int n_head, int nsp,
+                                                                         const float* __restrict__ q_full,
+                                                                         void* xq_out_) {
+@@ -1186,5 +1186,5 @@
+ // MMAs cost about one FP16 MMA where v2 spends two.  p.v takes each thread's 8 consecutive dims across the 8 n-tiles
+ // (n-tile j, column n = dim n * 8 + j), so a thread reads 8 bytes of a V row per cell and byte-transposes 4 cells.
+-__device__ __forceinline__ void imma16832(int* c, const uint32_t* a, const uint32_t* b) {
++__device__ __forceinline__ void imma16832(int* c [[maybe_unused]], const uint32_t* a [[maybe_unused]], const uint32_t* b [[maybe_unused]]) {
+ #if !STRATA_PA_SM80
+     __trap();
+@@ -1197,5 +1197,5 @@
+ }
+ // the low part's MMA: unsigned A (m in 0..255), signed B
+-__device__ __forceinline__ void imma16832_us(int* c, const uint32_t* a, const uint32_t* b) {
++__device__ __forceinline__ void imma16832_us(int* c [[maybe_unused]], const uint32_t* a [[maybe_unused]], const uint32_t* b [[maybe_unused]]) {
+ #if !STRATA_PA_SM80
+     __trap();
+@@ -1208,5 +1208,5 @@
+ }
+ // signed A (s8), unsigned B (m in 0..255) for transposed 3-pass Q.K
+-__device__ __forceinline__ void imma16832_su(int* c, const uint32_t* a, const uint32_t* b) {
++[[maybe_unused]] __device__ __forceinline__ void imma16832_su(int* c [[maybe_unused]], const uint32_t* a [[maybe_unused]], const uint32_t* b [[maybe_unused]]) {
+ #if !STRATA_PA_SM80
+     __trap();
+@@ -1234,13 +1234,13 @@
+ // 2-pass exact 16-bit signed split (|x| <= 127 -> X = rint(x * 256) = h * 256 + l, h in -127..127, l in -128..127):
+ // 8 full bits finer than INT8 KV while cutting IMMA count by 33% and eliminating the 40-byte stack spill in i8v3.
+-__device__ __forceinline__ void split2(float x, int& h, int& l) {
++[[maybe_unused]] __device__ __forceinline__ void split2(float x, int& h, int& l) {
+     const int X = __float2int_rn(x * 256.0f);
+     h = (X + 128) >> 8;
+     l = X - (h << 8);
+ }
+-__device__ __forceinline__ float join2(int h, int l) {
++[[maybe_unused]] __device__ __forceinline__ float join2(int h, int l) {
+     return (float) h + (float) l * (1.0f / 256.0f);
+ }
+-__device__ __forceinline__ void cp_async16_i8_ca(void* dst, const void* src, bool ok) {
++[[maybe_unused]] __device__ __forceinline__ void cp_async16_i8_ca(void* dst, const void* src, bool ok) {
+ #if !STRATA_PA_SM80
+     (void) dst; (void) src; (void) ok;
+@@ -4193,5 +4193,5 @@
+ using SmemW = SmemWT<16>;
+ 
+-__device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
++[[maybe_unused]] __device__ __forceinline__ wf8 wmma_f16(wh8 a [[maybe_unused]], wh8 b [[maybe_unused]], wf8 c) {
+ #if STRATA_PA_WMMA && STRATA_PA_GFX11
+     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+@@ -4204,5 +4204,5 @@
+ }
+ 
+-__device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
++[[maybe_unused]] __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
+ #if !STRATA_PA_GFX11 && defined(__GFX12__)
+     typedef _Float16 wh2 __attribute__((ext_vector_type(2)));
+@@ -4223,5 +4223,5 @@
+ }
+ 
+-__device__ __forceinline__ void pa_lds_barrier() {
++[[maybe_unused]] __device__ __forceinline__ void pa_lds_barrier() {
+ #if defined(__GFX12__)
+     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+@@ -4245,11 +4245,11 @@
+ // arithmetic, its order and the output bits are the same.
+ template <bool SPLIT, bool GATE, bool RPF, int TR, bool OUT_BF16 = false>
+-__device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q, QsaAttnPools p,
+-                                                                   const int32_t* __restrict__ ids,
+-                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
+-                                                                   int page_size, float scale_log2,
+-                                                                   float* __restrict__ attn, int cap,
+-                                                                   const float* __restrict__ qf,
+-                                                                   uint16_t* __restrict__ o16, int64_t ld16) {
++__device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ q [[maybe_unused]], QsaAttnPools p [[maybe_unused]],
++                                                                   const int32_t* __restrict__ ids [[maybe_unused]],
++                                                                   const int32_t* __restrict__ steps [[maybe_unused]], int n_kv_heads [[maybe_unused]],
++                                                                   int page_size [[maybe_unused]], float scale_log2 [[maybe_unused]],
++                                                                   float* __restrict__ attn [[maybe_unused]], int cap [[maybe_unused]],
++                                                                   const float* __restrict__ qf [[maybe_unused]],
++                                                                   uint16_t* __restrict__ o16 [[maybe_unused]], int64_t ld16 [[maybe_unused]]) {
+ #if STRATA_PA_WMMA
+     __shared__ typename SmemWSelect<TR, TR ? G : 16>::Type S;
+@@ -5629,9 +5629,9 @@
+ 
+ template <int KV_MODE, bool SPLIT>
+-__global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const float* __restrict__ q, QsaAttnPools p,
+-                                                                           const int32_t* __restrict__ ids,
+-                                                                           const int32_t* __restrict__ steps, int n_kv_heads,
+-                                                                           int page_size, float scale_log2,
+-                                                                           float* __restrict__ attn, int cap) {
++__global__ void __launch_bounds__(THREADS) prompt_attn_wmma_halo_kv_kernel(const float* __restrict__ q [[maybe_unused]], QsaAttnPools p [[maybe_unused]],
++                                                                           const int32_t* __restrict__ ids [[maybe_unused]],
++                                                                           const int32_t* __restrict__ steps [[maybe_unused]], int n_kv_heads [[maybe_unused]],
++                                                                           int page_size [[maybe_unused]], float scale_log2 [[maybe_unused]],
++                                                                           float* __restrict__ attn [[maybe_unused]], int cap [[maybe_unused]]) {
+ #if STRATA_PA_WMMA && STRATA_PA_GFX11
+     __shared__ SmemWHalo<KV_MODE> S;
+--- a/engine/src/kernels/cuda/qsa_select.cu
++++ b/engine/src/kernels/cuda/qsa_select.cu
+@@ -203,5 +203,5 @@
+ #endif
+ }
+-__device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
++__device__ __forceinline__ void mma_tf32(float* c [[maybe_unused]], const uint32_t* a [[maybe_unused]], const uint32_t* b [[maybe_unused]]) {
+ #if !STRATA_SEL_SM80
+     __trap();
+@@ -675,5 +675,5 @@
+ #endif   // !__HIPCC__
+ 
+-__global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
++[[maybe_unused]] __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __restrict__ pooled,
+                                                               const float* __restrict__ q_idx,
+                                                               const int32_t* __restrict__ steps, int64_t nq,
+@@ -804,5 +804,5 @@
+ constexpr int WQS = IDX_DIM + 8;           // bf16 elements per LDS row: 272 bytes, conflict-free 16-byte reads
+ 
+-__device__ __forceinline__ sel_f8 wmma_bf16(const sel_s8& a, const sel_s8& b, const sel_f8& c) {
++__device__ __forceinline__ sel_f8 wmma_bf16(const sel_s8& a [[maybe_unused]], const sel_s8& b [[maybe_unused]], const sel_f8& c) {
+ #if STRATA_SEL_GFX12
+     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+@@ -928,5 +928,5 @@
+ // 2-slice FP16 WMMA (exact mode / fallback): WQT=16 (4 waves), hi+lo FP16 (21-bit FP32-exact), 3 WMMAs, exact 32,768 B LDS.
+ typedef _Float16 sel_h8 __attribute__((ext_vector_type(8)));
+-__device__ __forceinline__ sel_f8 wmma_f16(const sel_h8& a, const sel_h8& b, const sel_f8& c) {
++[[maybe_unused]] __device__ __forceinline__ sel_f8 wmma_f16(const sel_h8& a, const sel_h8& b, const sel_f8& c) {
+ #if STRATA_SEL_GFX12
+     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+@@ -2299,5 +2299,5 @@
+     if (!early_exit)
+         for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
+-    if (threadIdx.x < nq) {
++    if (static_cast<int>(threadIdx.x) < nq) {
+         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+@@ -2364,5 +2364,5 @@
+     if (!early_exit)
+         for (int i = threadIdx.x; i < nq * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = q_idx[i];
+-    if (threadIdx.x < nq) {
++    if (static_cast<int>(threadIdx.x) < nq) {
+         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+@@ -2504,5 +2504,7 @@
+         __syncthreads();
+ 
++#if !defined(STRATA_VEGA20_HIP)  // Wave64: let the compiler choose for this dynamic loop.
+ #pragma unroll 2
++#endif
+         for (int j = 0; j < cur_nb; ++j) {
+             const float score = wide_l8_dot4_rs(ks[j], qv, k8, hi4, hi2);
+@@ -2595,5 +2597,5 @@
+                                                        int64_t max_blocks, float* __restrict__ out) {
+     __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
+-    if (threadIdx.x < nq) {
++    if (static_cast<int>(threadIdx.x) < nq) {
+         s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
+         s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
+@@ -3750,6 +3752,6 @@
+     __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
+     if (threadIdx.x < NQ) {
+-        s_nkv[threadIdx.x] = threadIdx.x < nq ? steps[threadIdx.x * kStepCount + kStepNKv] : 0;
+-        s_nbid[threadIdx.x] = threadIdx.x < nq ? steps[threadIdx.x * kStepCount + kStepNBid] : -1;
++        s_nkv[threadIdx.x] = static_cast<int>(threadIdx.x) < nq ? steps[threadIdx.x * kStepCount + kStepNKv] : 0;
++        s_nbid[threadIdx.x] = static_cast<int>(threadIdx.x) < nq ? steps[threadIdx.x * kStepCount + kStepNBid] : -1;
+     }
+     __syncthreads();
+@@ -7535,5 +7537,5 @@
+ 
+     // Pass 2: Tiled scan filtering score >= theta_i - 1e-4 in registers -> global shortlist
+-    bool use_tc = false;
++    [[maybe_unused]] bool use_tc = false;
+ #if !defined(__HIPCC__)
+     if (!exact && nq >= 8 && std::getenv("STRATA_QSA_WARP") == nullptr) {
+@@ -7626,5 +7628,5 @@
+ // Grid: (n_windows), Block: 128 threads (1 thread per initial block).
+ __global__ void __launch_bounds__(128)
+-k_qsa_ward_cluster_window(const float* __restrict__ ix_pooled, int win0, int n_wins,
++k_qsa_ward_cluster_window(const float* __restrict__ ix_pooled, int win0, int n_wins [[maybe_unused]],
+                           const int32_t* __restrict__ d_step_opt, QsaWardState st) {
+     const int win = win0 + (int) blockIdx.x;
+@@ -7914,5 +7916,5 @@
+ 
+ // Score exact recent tail blocks (cw*128 .. n_bid) per query (<= 256 blocks -> <10 us, 1 CTA per query)
+-__global__ void __launch_bounds__(256)
++[[maybe_unused]] __global__ void __launch_bounds__(256)
+ k_qsa_ward_score_tail(QsaWardState ward, const float* __restrict__ ix_pooled, const float* __restrict__ dead,
+                       const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+@@ -8449,5 +8451,5 @@
+     cudaStream_t st = (cudaStream_t) stream;
+ 
+-    bool use_tc = false;
++    [[maybe_unused]] bool use_tc = false;
+ #if !defined(__HIPCC__)
+     if (nq >= 8 && max_cent > 0 && std::getenv("STRATA_QSA_WARP") == nullptr) {
+--- a/engine/src/kernels/cuda/s2_gemv_quads.cu
++++ b/engine/src/kernels/cuda/s2_gemv_quads.cu
+@@ -29,5 +29,5 @@
+ //     group = (quad * 4) >> 6 = quad >> 4
+ constexpr int QK_S2 = 64;
+-constexpr int CODES_PER_BYTE_S2 = 4;
++[[maybe_unused]] constexpr int CODES_PER_BYTE_S2 = 4;
+ 
+ __global__ void s2_gemv_quads_kernel(const uint16_t* __restrict__ x, const uint8_t* __restrict__ codes,
+--- a/engine/src/kernels/cuda/s_gemv_pair.cu
++++ b/engine/src/kernels/cuda/s_gemv_pair.cu
+@@ -31,5 +31,5 @@
+ enum { SideS2 = 0, SideQ8K = 1, SideQ80 = 2 };
+ 
+-__device__ __forceinline__ float side_row(int kind, int cb, const uint8_t* x80, const uint8_t* x8k,
++__device__ __forceinline__ float side_row(int kind, int cb [[maybe_unused]], const uint8_t* x80, const uint8_t* x8k,
+                                           const uint8_t* codes, const float* scales, const float* off,
+                                           long long n_in, long long o, int lane, int bias, int codebook,
+--- a/engine/src/kernels/cuda/shared_expert.cu
++++ b/engine/src/kernels/cuda/shared_expert.cu
+@@ -86,5 +86,5 @@
+ 
+ 
+-__global__ void to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
++[[maybe_unused]] __global__ void to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) out[i] = f16_from_f32(in[i]);
+@@ -137,5 +137,5 @@
+     const int nw = ((int) blockDim.x + 31) >> 5;
+     if (warp == 0) {
+-        acc = (threadIdx.x < nw) ? scratch[threadIdx.x] : 0.0;
++        acc = (static_cast<int>(threadIdx.x) < nw) ? scratch[threadIdx.x] : 0.0;
+         acc = warp_sum_d(acc);
+         if (threadIdx.x == 0) out[0] = (float) (1.0 / (1.0 + exp(-acc)));
+@@ -153,5 +153,5 @@
+     gate[0] = __fdividef(1.0f, 1.0f + __expf(-gate[0]));
+ }
+-__global__ void native_scalar_sigmoid_multi_kernel(float* gate) {   // thread t = token t, same expression
++[[maybe_unused]] __global__ void native_scalar_sigmoid_multi_kernel(float* gate) {   // thread t = token t, same expression
+     gate[threadIdx.x] = __fdividef(1.0f, 1.0f + __expf(-gate[threadIdx.x]));
+ }
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -376,5 +376,5 @@
+ // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
+ template <int MAX_T, bool EXACT_T>
+-__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks, float* hist, const float* __restrict__ qkv,
++__global__ void __launch_bounds__(S) gdn_conv_ab_kernel(int conv_blocks [[maybe_unused]], float* hist, const float* __restrict__ qkv,
+                                                         const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads,
+                                                         float eps, int t_begin, bool commit, const float* __restrict__ x,
+@@ -837,5 +837,7 @@
+ #pragma unroll
+     for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+-#pragma unroll
++#if !defined(STRATA_VEGA20_HIP)  // Wave64: let the compiler choose for this dynamic loop.
++#pragma unroll
++#endif
+     for (int t = 0; t < MAXT; ++t) {
+         if (t >= n) break;
+@@ -2252,5 +2254,5 @@
+ // BW-DENSE STRATA_SMALL_UNR bit 1: see gdn_ab_body (bw_dense_defaults.hpp: on for a 12.0 card, else off; the variable wins)
+ static int gdn_ab_fast() {
+-    static int per_dev[64];   // 0 unknown, else bit + 1
++    [[maybe_unused]] static int per_dev[64];   // 0 unknown, else bit + 1
+     const char* e = std::getenv("STRATA_SMALL_UNR");
+ #if defined(__HIPCC__)
+@@ -4328,5 +4330,5 @@
+ // order of first occurrence; group g's entries are its occurrences in increasing i - exactly the loop above
+ // (S26: the one-thread loop took ~44 us per call on gfx1151, 48 per window).
+-__global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
++[[maybe_unused]] __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                          int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                          long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+@@ -5262,5 +5264,5 @@
+ // Fuses gdn_conv_l2_multi + gdn_ab_wmma + 64-CU split-8 GDN recurrence + gdn_out_norm_q8 into 1 launch (90 -> 30 nodes!).
+ // Exact 3-way BF16 split for a/b (full FP32 mantissa) + exact sequential 4-way split-8 recurrence, <=16 KB LDS, PRIV=0!
+-__device__ __forceinline__ float gdn_conv4_exact(float v0, float cw0, float v1, float cw1,
++[[maybe_unused]] __device__ __forceinline__ float gdn_conv4_exact(float v0, float cw0, float v1, float cw1,
+                                                  float v2, float cw2, float x, float cw3) {
+ #if defined(__HIPCC__)
+--- a/engine/src/kernels/cuda/vhead_bitplane.cu
++++ b/engine/src/kernels/cuda/vhead_bitplane.cu
+@@ -125,5 +125,5 @@
+ }
+ 
+-__device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
++[[maybe_unused]] __device__ __forceinline__ uint32_t unpack_s4x4(uint16_t p) {
+     const uint32_t v = (uint32_t) (p & 0x000Fu) |
+                        ((uint32_t) (p & 0x00F0u) << 4) |
+@@ -154,5 +154,5 @@
+ }
+ 
+-__global__ void repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
++[[maybe_unused]] __global__ void repack_q8_0_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
+                                          uint16_t* __restrict__ d_tiled, uint16_t* __restrict__ rho_sb,
+                                          int n_in, int n_out) {
+@@ -248,5 +248,5 @@
+ // Q6_K -> 4-bit nibble uint2 hi_tiled (254 MiB) + per-32 fp16 d_tiled (31.8 MiB) for full-rate m16n8k32!
+ // Zero offset term (centered round-to-nearest hi4 in [-8..7]) with exact FP64 per-group L2 residual norm.
+-__global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
++[[maybe_unused]] __global__ void repack_q6_k_tiled_kernel(const uint8_t* __restrict__ src, uint2* __restrict__ hi_tiled,
+                                          uint16_t* __restrict__ d_tiled, uint16_t* __restrict__ rho_sb,
+                                          int n_in, int n_out) {
+@@ -927,5 +927,5 @@
+ }
+ 
+-int current_cc() {
++[[maybe_unused]] int current_cc() {
+ #if defined(__HIPCC__)
+     return 0;
+--- a/engine/src/kernels/iq_multi_parity.cpp
++++ b/engine/src/kernels/iq_multi_parity.cpp
+@@ -447,5 +447,5 @@
+                 bool ok = std::isfinite(fd) && std::isfinite(fs) && fd > 0.0f &&
+                           ((os & 0x7c00) != 0x7c00 ? gs == os : std::fabs(fs) == 65504.0f && (fs < 0) == (sum < 0));
+-                for (int i = 0; i < 32; ++i) ok = ok && (int8_t) g[4 + i] >= -127 && (int8_t) g[4 + i] <= 127;
++                for (int i = 0; i < 32; ++i) ok = ok && (int8_t) g[4 + i] >= -127;
+                 if (ok) ++clamped;
+                 else { ++bad; std::printf("  q8_1 path %d block %d: d %g sum %g not finite and clamped\n", path, b, fd, fs); }
+--- a/engine/src/mgpu/probe.cpp
++++ b/engine/src/mgpu/probe.cpp
+@@ -32,5 +32,5 @@
+ }
+ 
+-std::string fmt_ver(int v) {
++[[maybe_unused]] std::string fmt_ver(int v) {
+     char b[48];
+     std::snprintf(b, sizeof(b), "%d.%d", v / 1000, (v % 1000) / 10);
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -120,5 +120,5 @@
+     pf_lds_barrier();
+     const int nw = (blockDim.x + 31) >> 5;
+-    float t = (threadIdx.x < nw) ? sh[threadIdx.x] : 0.0f;
++    float t = (static_cast<int>(threadIdx.x) < nw) ? sh[threadIdx.x] : 0.0f;
+     if (w == 0) t = warp_sum(t);
+     if (threadIdx.x == 0) sh[0] = t;
+@@ -468,5 +468,7 @@
+     if (threadIdx.x == 0) rs_out[row] = rs;
+     k = 0;
+-#pragma unroll
++#if !defined(STRATA_VEGA20_HIP)  // Wave64: let the compiler choose for this dynamic loop.
++#pragma unroll
++#endif
+     for (int d = threadIdx.x; d < N; d += 256, ++k) {
+         const float x = v[k] * rs * w[c * N + d];
+@@ -1225,5 +1227,7 @@
+     if (threadIdx.x == 0) rs_out[row] = rs;
+     k = 0;
+-#pragma unroll
++#if !defined(STRATA_VEGA20_HIP)  // Wave64: let the compiler choose for this dynamic loop.
++#pragma unroll
++#endif
+     for (int d = threadIdx.x; d < N; d += 256, ++k) {
+         const float y = x[k] * rs * w[c * N + d];
+@@ -1594,5 +1598,7 @@
+     };
+     p0 = input(tb - 3); p1 = input(tb - 2); p2 = input(tb - 1);
++#if !defined(STRATA_VEGA20_HIP)  // Wave64: let the compiler choose for this dynamic loop.
+ #pragma unroll 4
++#endif
+     for (int64_t t = tb; t < te; ++t) {
+         const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+@@ -4201,5 +4207,5 @@
+ // Cuts lo16 global traffic 4x (32 vs 128 N-blocks) and turns scalar 32B R16/mixed_h/mixed16 accesses into
+ // 100% 128-byte cacheline-coalesced uint4 vector loads & stores with bit-exact FP32 epilogue!
+-__device__ __forceinline__ void um_lds_barrier() {
++[[maybe_unused]] __device__ __forceinline__ void um_lds_barrier() {
+ #if defined(__GFX12__)
+     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -517,6 +517,6 @@
+ int g_sp_sm = 0;                                   // the card's multiprocessor count
+ int g_sp_pool_workers = 0;                         // the CPU pool's workers (BW-H: the link-aware share rule reads it)
+-int g_sp_cc_major = 0, g_sp_cc_minor = 0;          // the card's compute capability
+-bool g_sp_integrated = true;                       // not known as discrete until the card answered
++[[maybe_unused]] int g_sp_cc_major = 0, g_sp_cc_minor = 0;          // the card's compute capability
++[[maybe_unused]] bool g_sp_integrated = true;                       // not known as discrete until the card answered
+ // STRATA_SWITCH_POINT as set: -1 unset, 1 for "1", 0 for any other value (the way back)
+ inline int switch_point_env() {
+@@ -10590,5 +10590,5 @@
+     };
+     core::SessionState* ssp = ss_of(0);
+-    const bool multi = segs.size() > 1;
++    [[maybe_unused]] const bool multi = segs.size() > 1;
+     int64_t n = 0;                       // all the prompts' tokens
+     for (const Seg& sg : segs) n += sg.n;
+@@ -10669,5 +10669,5 @@
+         const LmSub& sb = sub_at(gi);
+         const int64_t* tokens = segs[(size_t) sb.seg].tokens;
+-        core::SessionState* ssq = ss_of((size_t) sb.seg);
++        [[maybe_unused]] core::SessionState* ssq = ss_of((size_t) sb.seg);
+         const int64_t c0 = sb.c0, T = sb.T;
+         const std::array<int32_t, 2>& prev0 = prev0s[(size_t) sb.seg];
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -485,5 +485,5 @@
+ // The expert layout is Q4S (a .strata tier's experts read in place, the "sk" layout).  `ExpertLayout::sk` exists only in a build with Q4S
+ // (STRATA_HAVE_Q4S: the CUDA / HIP q4_lite shape and the SYCL engine); a Metal, CPU-only or Flash-Next build has no Q4S layout.
+-static bool q4s_layout() {
++[[maybe_unused]] static bool q4s_layout() {
+ #if defined(STRATA_HAVE_Q4S)
+     return strata::kernels::cpu::expert_layout().sk;
+@@ -11467,5 +11467,5 @@
+     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
+         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
+-        const auto& lay = strata::kernels::cpu::expert_layout();
++        [[maybe_unused]] const auto& lay = strata::kernels::cpu::expert_layout();
+         const int asked = o.expert_cache;
+         const uint64_t budget = (uint64_t) asked * nibble_max_slot_bytes();
+@@ -11493,5 +11493,5 @@
+         size_t free_b = 0, total_b = 0;
+         free_b = strata::core::device_free_bytes(); (void) total_b;
+-        const auto& lay = strata::kernels::cpu::expert_layout();
++        [[maybe_unused]] const auto& lay = strata::kernels::cpu::expert_layout();
+         // what the uniform sizing granted, in the 256-byte slots the loop below counts: the blob formats of 1280 / 2560
+         // rows are whole multiples of 256 already; an NVFP4 blob's 16-byte scale tail is not, and the unrounded budget
+@@ -11726,5 +11726,5 @@
+             if (per_layer_bytes > 0) {
+                 // Cutting the list short would put one layer's blob in the next layer's range.
+-                const auto& lay = strata::kernels::cpu::expert_layout();
++                [[maybe_unused]] const auto& lay = strata::kernels::cpu::expert_layout();
+                 int64_t q = keep_bytes / (int64_t) per_layer_bytes;
+                 if (q > g.n_expert) q = g.n_expert;
+@@ -23628,5 +23628,5 @@
+             if (pmtp && !pipe_inflight() && !batch_on() && !pmtp_settle()) return false;
+             if (!pipe_inflight() && !batch_on() && bt_windows > 0) {   // all idle: the timing line, as batch_step
+-                const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
++                [[maybe_unused]] const double w = (double) bt_windows, wall = std::chrono::duration<double, std::milli>(Clock::now() - bt_start).count();
+                 p4.span_end(wall);
+                 pc.flush(wall, pc_ex());
+@@ -29827,8 +29827,8 @@
+                                 }
+                             }
+-                            int u3 = -1; float r3 = 0.0f;
++                            float r3 = 0.0f;
+                             if (u2 > 0) {
+                                 for (int u = 1; u < srv_tree16.T; ++u) {
+-                                    if (srv_tree16.parent[u] == u2 && srv_tree16.reach[u] > r3) { r3 = srv_tree16.reach[u]; u3 = u; }
++                                    if (srv_tree16.parent[u] == u2 && srv_tree16.reach[u] > r3) { r3 = srv_tree16.reach[u]; }
+                                 }
+                             }
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -218,5 +218,5 @@
+     const int t = blockIdx.x;
+     float* xr = x + (size_t) t * n;
+-    if (threadIdx.x < K_)   // pick k's row: t * K + k, or its sorted row (`prow`, the prompt's MMQ order)
++    if (static_cast<int>(threadIdx.x) < K_)   // pick k's row: t * K + k, or its sorted row (`prow`, the prompt's MMQ order)
+         pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
+     __syncthreads();
+@@ -258,5 +258,5 @@
+     else alpha[(size_t) blockIdx.y * HV + r] = softplus(acc + dt[r]) * ssm_a[r];
+ }
+-__global__ void k_add(float* x, const float* y, int64_t n) {
++[[maybe_unused]] __global__ void k_add(float* x, const float* y, int64_t n) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) x[i] += y[i];
+@@ -292,5 +292,5 @@
+ }
+ /// sh[t] *= sigmoid(gate[t]) (the shared expert's scalar gate), rows of n.
+-__global__ void k_gate_rows(float* sh, const float* gate, int n, int T) {
++[[maybe_unused]] __global__ void k_gate_rows(float* sh, const float* gate, int n, int T) {
+     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= (int64_t) n * T) return;
+@@ -835,5 +835,5 @@
+ /// k_kv_f16's source with the cache in 4 bits (--kv fp4): compact [kvh][P][HD] halves, dequantised on the way.
+ __global__ void k_kv_q4_f16(const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc, __half* k16,
+-                            __half* v16, int ctx, int P, int HD, int HKV) {
++                            __half* v16, int ctx, int P, int HD, int HKV [[maybe_unused]]) {
+     // one block per (KV head, cell): the codes are dequantised into shared, rotated back out of the Hadamard basis
+     // the store put them in, and written out.  The prompt path's GEMMs then see plain unrotated operands.
+@@ -2714,5 +2714,5 @@
+         const auto& g = m->g;
+         const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
+-        const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
++        [[maybe_unused]] const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
+         const int C = (int) g.ssm_conv_channels;
+         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+--- a/engine/src/qwen35/q36_kernels.cuh
++++ b/engine/src/qwen35/q36_kernels.cuh
+@@ -232,5 +232,5 @@
+     const int t = blockIdx.x;
+     float* xr = x + (size_t) t * n;
+-    if (threadIdx.x < K_) pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
++    if (static_cast<int>(threadIdx.x) < K_) pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
+     __syncthreads();
+     const float* wr = wts + (size_t) t * K_;

@@ -19,7 +19,15 @@ qsa_parity
 qsa_topk_parity
 qsa_select_bench
 strata-topo
+mgpu_device_set_test
+mgpu_placement_test
+mgpu_transport_choice_test
+mgpu_pcie_link_test
 mgpu_device_guard_test
 mgpu_probe_test
 mgpu_transport_test
 hip_vega20_native
+hip_vega20_mmvq
+hip_vega20_schedule
+hip_vega20_taps
+iq_multi_parity

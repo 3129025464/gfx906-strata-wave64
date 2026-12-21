@@ -1,0 +1,307 @@
+--- a/terminal/serve/test_server.py
++++ b/terminal/serve/test_server.py
+@@ -6358,13 +6358,15 @@
+ 
+     def test_death_note_reports_abort_on_posix_sigabrt_without_memory_evidence(self):
+         self._as_a_posix_pc()
+-        # #9850: on POSIX, SIGABRT (-6) with no GPU/RAM/watchdog evidence in the log is an explicit abort, not an OOM kill
++        # #9850: simulate a negative signal exit using this interpreter's signal table
++        # (SIGABRT is 6 on Linux, 22 on Windows). The log contains no memory evidence.
++        import signal
+         import tempfile
+         engine = self.bare(0.3)
+         with tempfile.TemporaryDirectory() as d:
+             engine.log_path = os.path.join(d, "e.log")
+             open(engine.log_path, "w").close()
+-            engine.proc.poll.return_value = -6
++            engine.proc.poll.return_value = -int(signal.SIGABRT)
+             note = engine.death_note()
+         self.assertIn("aborted", note)
+         self.assertIn("SIGABRT", note)
+--- a/terminal/strata_cli/client.py
++++ b/terminal/strata_cli/client.py
+@@ -15,6 +15,21 @@
+ 
+ 
+ MAX_BODY = 2 * 1024 * 1024
++MAX_TELEMETRY_DEPTH = 128
++
++
++def _check_telemetry_depth(data: Any) -> None:
++    """Newer JSON decoders can accept very deep inputs. Bound nesting explicitly."""
++    stack = [iter((data,))]
++    while stack:
++        for value in stack[-1]:
++            if isinstance(value, (dict, list)):
++                if len(stack) > MAX_TELEMETRY_DEPTH:
++                    raise ValueError("telemetry nesting limit exceeded")
++                stack.append(iter(value.values() if isinstance(value, dict) else value))
++                break
++        else:
++            stack.pop()
+ 
+ 
+ def complete_slots(work: dict) -> list[dict] | None:
+@@ -139,6 +154,7 @@
+             raise ClientError(f"cannot reach Strata server: {type(e).__name__}") from e
+         try:
+             data = json.loads(body)
++            _check_telemetry_depth(data)
+         except (ValueError, UnicodeDecodeError, RecursionError) as e:
+             raise ClientError("server returned malformed JSON telemetry") from e
+         if not isinstance(data, dict):
+--- a/terminal/strata_cli/launch/runner.py
++++ b/terminal/strata_cli/launch/runner.py
+@@ -795,6 +795,16 @@
+     defaults file put there last time (and nobody changed since) is not carried: the defaults file as it is now decides it (#5858)."""
+     if not prev:
+         return
++    # The native reader accepts a per-run minimum for small images. Rebuilding
++    # this preset must not lose a hand edit or transfer it to another reader.
++    vision, old = cfg.get("vision"), prev.get("vision")
++    if (isinstance(vision, dict) and isinstance(old, dict) and "min_tokens" not in vision and
++            cfg.get("model_name") and cfg["model_name"] == prev.get("model_name") and
++            vision.get("gpu") is True and old.get("gpu") is True and
++            all(vision.get(k) and vision[k] == old.get(k) for k in ("mmproj", "model"))):
++        minimum, maximum = old.get("min_tokens"), vision.get("max_tokens")
++        if type(minimum) is int and type(maximum) is int and 0 < minimum <= maximum:
++            vision["min_tokens"] = minimum
+     from_defaults = prev.get(USER_DEFAULTS_KEY) if isinstance(prev.get(USER_DEFAULTS_KEY), dict) else {}
+ 
+     def untouched_default(key: str) -> bool:
+--- a/terminal/strata_control/benchmarking.py
++++ b/terminal/strata_control/benchmarking.py
+@@ -139,8 +139,10 @@
+     """Request cancellation only for the exact active owner-local benchmark."""
+     directory = path.parent if path.name in ("results.json", "progress.json") else path
+     details = directory.lstat()
+-    if not stat.S_ISDIR(details.st_mode) or (os.name == "posix" and
+-            (posix_owner.owner_only_wrong(directory, details))):
++    # A Windows junction is reported as a directory, not a symbolic link.
++    reparse = getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
++    if reparse or not stat.S_ISDIR(details.st_mode) or (os.name == "posix" and
++            posix_owner.owner_only_wrong(directory, details)):
+         raise ProfileError(posix_owner.owner_only_text("benchmark output directory must be owner-only", directory), 5)
+     if benchmark_activity(profile, directory) != "active":
+         raise ProfileError("the exact benchmark run is not active", 6)
+--- a/terminal/strata_control/recipes.py
++++ b/terminal/strata_control/recipes.py
+@@ -181,7 +181,8 @@
+     path = _path(profile, name)
+     try:
+         details = path.lstat()
+-        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_BYTES:
++        if (not stat.S_ISREG(details.st_mode) or details.st_nlink != 1 or details.st_size > MAX_BYTES or
++                getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+             raise ProfileError("recipe must be a regular file under 64 KiB", 5)
+         if os.name == "posix" and (posix_owner.owner_only_wrong(path, details)):
+             raise ProfileError(posix_owner.owner_only_text("recipe file must be owner-only (mode 0600)", path), 5)
+@@ -257,7 +258,8 @@
+     path = _history_dir(profile, name) / f"{target_revision}.json"
+     try:
+         details = path.lstat()
+-        if not stat.S_ISREG(details.st_mode) or details.st_size > MAX_BYTES:
++        if (not stat.S_ISREG(details.st_mode) or details.st_nlink != 1 or details.st_size > MAX_BYTES or
++                getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+             raise ProfileError("recipe history must be a regular file under 64 KiB", 5)
+         if os.name == "posix" and (posix_owner.owner_only_wrong(path, details)):
+             raise ProfileError(posix_owner.owner_only_text("recipe history file must be owner-only", path), 5)
+--- a/terminal/tests/terminal/test_bench.py
++++ b/terminal/tests/terminal/test_bench.py
+@@ -160,9 +160,22 @@
+             with self.assertRaisesRegex(ProfileError, "exact benchmark run is not active"):
+                 benchmarking.request_cancel("local", wrong)
+             linked = self.root / "linked-run"
+-            linked.symlink_to(output, target_is_directory=True)
+-            with self.assertRaisesRegex(ProfileError, "owner-only"):
+-                benchmarking.request_cancel("local", linked)
++            try:
++                linked.symlink_to(output, target_is_directory=True)
++            except OSError as exc:
++                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
++                    raise
++                # Non-elevated Windows still supports real directory reparse points.
++                import _winapi
++                _winapi.CreateJunction(str(output.resolve()), str(linked.absolute()))
++            try:
++                with self.assertRaisesRegex(ProfileError, "owner-only"):
++                    benchmarking.request_cancel("local", linked)
++            finally:
++                if linked.is_symlink():
++                    linked.unlink()
++                else:
++                    linked.rmdir()  # junction only, never its target
+             with mock.patch("strata_control.profiles.load", return_value=({"id": "local"}, "a" * 16)):
+                 request = management.dispatch({"schema_version": 1, "action": "bench.cancel",
+                                                "profile": "local",
+--- a/terminal/tests/terminal/test_connections.py
++++ b/terminal/tests/terminal/test_connections.py
+@@ -218,8 +218,17 @@
+             server.server_close()
+             thread.join(timeout=2)
+ 
++    def test_telemetry_depth_includes_nested_objects_and_arrays(self):
++        from strata_cli.client import MAX_TELEMETRY_DEPTH, _check_telemetry_depth
++        value = "[" * 2048
++        for depth in range(MAX_TELEMETRY_DEPTH):
++            value = [value] if depth % 2 else {"nested": value}
++        _check_telemetry_depth(value)
++        with self.assertRaises(ValueError):
++            _check_telemetry_depth({"ok": True, "nested": value})
++
+     def test_deeply_nested_telemetry_returns_one_redacted_error(self):
+-        depth = 20000  # Python 3.13 parses 1100 levels; the recursion limit is reached at a few thousand on every version
++        depth = 20000
+         body = b"[" * depth + b"0" + b"]" * depth
+ 
+         class Handler(BaseHTTPRequestHandler):
+--- a/terminal/tests/terminal/test_launch.py
++++ b/terminal/tests/terminal/test_launch.py
+@@ -328,6 +328,29 @@
+         self.assertEqual(derive_config(base, S.LaunchSettings(), bool_flags=frozenset())["args"],
+                          [*base["args"], "--prompt-cache-spread"])
+ 
++    def test_image_minimum_is_local_to_the_same_gpu_reader(self):
++        vision = {"gpu": True, "model": "x.gguf", "mmproj": "v.gguf", "max_tokens": 1024}
++        base = {**self.BASE, "vision": vision}
++        before = {**base, "vision": {**vision, "min_tokens": 480}}
++
++        def start(previous, **changes):
++            cfg = derive_config({**base, "vision": {**vision, **changes}}, S.LaunchSettings(),
++                                bool_flags=frozenset(), prev=previous)
++            return cfg["vision"].get("min_tokens")
++
++        self.assertEqual(start(before), 480)
++        self.assertNotIn("min_tokens", vision)
++        self.assertIsNone(start(None))
++        self.assertIsNone(start({**before, "model_name": "other"}))
++        self.assertEqual(start(before, min_tokens=64), 64)
++        for changes in ({"gpu": False}, {"mmproj": "different.gguf"}, {"model": "y.gguf"},
++                        {"max_tokens": 300}, {"max_tokens": None}):
++            with self.subTest(changes=changes):
++                self.assertIsNone(start(before, **changes))
++        for value in (0, -1, True, "480", 1025, None):
++            with self.subTest(value=value):
++                self.assertIsNone(start({**base, "vision": {**vision, "min_tokens": value}}))
++
+     def test_settings_view_values_survive_the_next_launch(self):
+         # About > Settings on the web page writes into the config this model started with (serve/runconfig.py saves there).
+         # The next `strata launch` rebuilds that file from the installed one: a saved value must not quietly revert there.
+@@ -603,10 +626,14 @@
+         self.assertIn("--set-default-data-dir", a)             # a folder the person chose is the remembered one (the app and the next start use it)
+ 
+     def test_a_mac_gets_only_the_options_its_setup_knows(self):
+-        with mock.patch.object(sys, "platform", "darwin"):
+-            a = self.runner(data_dir="/d", gpus=[0])
+-        self.assertEqual(a, ["--yes", "--no-start", "--family", "qwen", "--model", "IQ3_XXS", "--context", "32768", "--vision", "no", "--data-dir", "/d",
+-                             "--set-default-data-dir"])
++        # Patching sys.platform alone still probes the test machine's real AMD cards.
++        # Check both the fallback and the Metal install with its supported drafter.
++        prefix = ["--yes", "--no-start", "--family", "qwen", "--model", "IQ3_XXS", "--context", "32768", "--vision", "no"]
++        suffix = ["--data-dir", "/d", "--set-default-data-dir"]
++        for backend, extra in (("unknown", []), ("metal", ["--drafter", "dflash2"])):
++            with self.subTest(backend=backend), mock.patch.object(sys, "platform", "darwin"), \
++                    mock.patch("strata_control.drafting.hardware_for", return_value=(backend, [])):
++                self.assertEqual(self.runner(data_dir="/d", gpus=[0]), prefix + extra + suffix)
+ 
+ 
+ class AdoptRules(unittest.TestCase):
+--- a/terminal/tests/terminal/test_monitor_bundle.py
++++ b/terminal/tests/terminal/test_monitor_bundle.py
+@@ -264,9 +264,21 @@
+             bundle = root / "monitor.pyz"
+             build(bundle)
+             linked = root / "linked.pyz"
+-            linked.symlink_to(bundle)
+-            with self.assertRaisesRegex(ValueError, "bounded regular"):
+-                verify(linked)
++            # Always check a real hard link, even without Windows symlink privileges.
++            os.link(bundle, linked)
++            try:
++                with self.assertRaisesRegex(ValueError, "bounded regular"):
++                    verify(linked)
++            finally:
++                linked.unlink()
++            try:
++                linked.symlink_to(bundle)
++            except OSError as exc:
++                if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
++                    raise
++            else:
++                with self.assertRaisesRegex(ValueError, "bounded regular"):
++                    verify(linked)
+             with bundle.open("ab") as stream:
+                 stream.write(b"x" * (1024 * 1024))
+             with self.assertRaisesRegex(ValueError, "bounded regular"):
+--- a/terminal/tests/terminal/test_recipes.py
++++ b/terminal/tests/terminal/test_recipes.py
+@@ -208,9 +208,21 @@
+         path.unlink()
+         outside = self.root / "outside.json"
+         outside.write_bytes(original)
+-        path.symlink_to(outside)
+-        with self.assertRaisesRegex(profiles.ProfileError, "regular file"):
+-            recipes.load("local", "restart")
++        # Always check a real hard link, even without Windows symlink privileges.
++        os.link(outside, path)
++        try:
++            with self.assertRaisesRegex(profiles.ProfileError, "regular file"):
++                recipes.load("local", "restart")
++        finally:
++            path.unlink()
++        try:
++            path.symlink_to(outside)
++        except OSError as exc:
++            if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
++                raise
++        else:
++            with self.assertRaisesRegex(profiles.ProfileError, "regular file"):
++                recipes.load("local", "restart")
+ 
+     def test_init_rejects_conflicting_default_name_before_other_writes(self):
+         recipes.create("local", "check", "runtime.restart")
+--- a/terminal/tools/test_qwen4_intel_auto.py
++++ b/terminal/tools/test_qwen4_intel_auto.py
+@@ -6,6 +6,7 @@
+ import os
+ import sys
+ import unittest
++from unittest import mock
+ from pathlib import Path
+ 
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+@@ -312,7 +313,20 @@
+         self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="sycl"), [])
+         self.assertEqual(F.kv_resident_args(31.79, 64, 131072, kv="int8", backend="SYCL"), [])
+ 
+-    def test_the_run_config_arguments(self):
++    def test_hip_gguf_kv_policy_by_os_and_arch(self):
++        for platform, arch, grow in (("win32", "gfx1150", True), ("linux", "gfx1150", False),
++                                     ("win32", "gfx906", False), ("linux", "gfx906", False)):
++            with self.subTest(platform=platform, arch=arch), mock.patch.object(sys, "platform", platform), \
++                    mock.patch.object(F, "_hip_archs_detected", return_value=[arch]):
++                args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", ctx=131072, kv="int8",
++                                          vram_gb=24.0, ram_gb=64.0, backend="hip")
++                self.assertEqual("--kv-grow" in args, grow)
++                self.assertEqual("--kv-resident" in args, not grow)
++                if not grow:
++                    self.assertEqual(args[args.index("--kv-resident") + 1], "32768")
++
++    @mock.patch.object(F, "_hip_archs_detected", return_value=["gfx906", "gfx906"])
++    def test_the_run_config_arguments(self, _detected):
+         for be in ("cuda", "hip", "metal", None):                      # the other backends write what they wrote before (the identity run compares the bytes)
+             args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=24.0, ram_gb=64.0, backend=be)
+             self.assertEqual(args[args.index("--kv-resident") + 1] if "--kv-resident" in args else None, "32768", be)
+--- a/tools/packaging/monitor_bundle.py
++++ b/tools/packaging/monitor_bundle.py
+@@ -97,7 +97,9 @@
+ 
+ def verify(bundle: Path) -> dict:
+     for path, limit in ((bundle, MAX_BUNDLE_BYTES), (manifest_path(bundle), MAX_MANIFEST_BYTES)):
+-        if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size > limit:
++        info = path.lstat()
++        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit or
++                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+             raise ValueError("bundle and manifest must be bounded regular files")
+     report = json.loads(manifest_path(bundle).read_text())
+     if (not isinstance(report, dict) or type(report.get("schema_version")) is not int or

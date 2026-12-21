@@ -1,0 +1,93 @@
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -661,7 +661,10 @@
+       target_link_libraries(hip_vega20_wave PRIVATE strata_hip_runtime)
+       add_test(NAME hip_vega20_wave COMMAND hip_vega20_wave)
+       list(APPEND _strata_hip_tests hip_vega20_wave)
+-      target_sources(strata_kernels PRIVATE src/kernels/cuda/vega20_native.hip)
++      target_sources(strata_kernels PRIVATE src/kernels/cuda/vega20_native.hip src/kernels/cuda/vega20_taps.hip)
++      # Explicit two-device check, not a mandatory test on a single-card machine.
++      add_executable(hip_vega20_taps tests/hip/vega20_taps.cpp)
++      target_link_libraries(hip_vega20_taps PRIVATE strata_kernels strata_hip_runtime)
+       add_executable(hip_vega20_native tests/hip/vega20_native.cpp)
+       target_include_directories(hip_vega20_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda)
+       target_link_libraries(hip_vega20_native PRIVATE strata_kernels strata_hip_runtime)
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -527,6 +527,10 @@
+     /// asynchronously into the final (head) stage's DFlash2 landing buffer right at stage boundary handoff, overlapping
+     /// the tap copies with later stages' compute.  Propagates along the verifier chain; nullptr disables.
+     void set_split_tap_forward(float* landing, int landing_device);
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++    // Only the source verifier of a proven two-GPU peer handoff may use this.
++    void enable_vega20_tap_peer(int device) { tap_peer_device_ = device; }
++#endif
+ 
+     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
+     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
+@@ -892,6 +896,9 @@
+     cudaEvent_t tap_ready_ev_ = nullptr;          ///< STRATA_SPLIT_DFLASH2: cs_ -> tap_cs_ handoff event on overlapped chain
+     float* tap_fwd_landing_ = nullptr;            ///< STRATA_SPLIT_DFLASH2: head-stage DFlash2 landing (nullptr = off)
+     int tap_fwd_dev_ = -1;
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++    int tap_peer_device_ = -1;
++#endif
+     int tap_fwd_rows_ = 0;                        ///< rows already forwarded eagerly for the current window
+     void forward_stage_taps(int rows, bool wait_cs);
+ #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -16193,6 +16193,10 @@
+ #if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
+                 if (p2p_handoff && !split_same && dev_from != dev_to) {
+                     // Do not leak a rejected peer request to the next HIP launch.
++                    if (p2p_allocated && n_stages == 2) {
++                        const char* v = std::getenv("STRATA_VEGA20_TAP_PEER");
++                        if (v && std::strcmp(v, "1") == 0) ver.enable_vega20_tap_peer(dev_to);
++                    }
+                     if (!p2p_allocated && hipPeekAtLastError() == hipErrorPeerAccessUnsupported)
+                         (void) hipGetLastError();
+                     std::fprintf(stderr, "strata gfx906: decode GPU %d -> %d: %s (%zu bytes)\n",
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -12,6 +12,9 @@
+ #include "strata/core/device_hits_plan.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/verify.hpp"
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++#include "strata/kernels/vega20_taps.hpp"
++#endif
+ #include "strata/core/r9700_q4.hpp"
+ #include "strata/core/kqp_parallel.hpp"
+ #include "strata/core/r9700_q4_draft.hpp"
+@@ -1083,6 +1086,30 @@
+     const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+                                                     (int) lb_, (int) g_->n_layers);
+     const int64_t nv = (int64_t) tap_layers_.size();
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++    // Keep the same producer stream and completion event as the row-wise path.
++    // An explicit opt-in also needs STRATA_SPLIT_DFLASH2 and peer VRAM setup.
++    if (tap_peer_device_ >= 0 && tap_peer_device_ == tap_fwd_dev_ && rows > 1 && rows <= 16 &&
++        N > 0 && slot0 >= 0 && nv > 0 && slot0 + nv <= nt_all) {
++        float* dst = tap_fwd_landing_ + (size_t) slot0 * (size_t) N;
++        const auto e = strata::kernels::vega20_forward_taps(dst, tap_dev_, (size_t) (nv * N),
++                                                            (size_t) (nt_all * N), rows, tap_cs_);
++        if (e == hipSuccess) {
++            if (cudaEventRecord(tap_ev_, tap_cs_) == cudaSuccess) {
++                tap_fwd_rows_ = rows;
++                static const bool logged = (std::fprintf(stderr, "strata gfx906: fused P2P DFlash2 taps GPU %d -> %d (%d rows)\n",
++                                                         device_, tap_fwd_dev_, rows), true);
++                (void) logged;
++            } else {
++                (void) cudaGetLastError();  // gather retries on the same stream
++            }
++            return;
++        }
++        tap_peer_device_ = -1;
++        std::fprintf(stderr, "strata gfx906: fused DFlash2 launch failed (%d); reverting to row copies\n", (int) e);
++        (void) hipGetLastError();
++    }
++#endif
+     for (int r = 0; r < rows; ++r) {
+         const float* src = tap_dev_ + (size_t) r * (size_t) (nv * N);
+         float* dst = tap_fwd_landing_ + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N;

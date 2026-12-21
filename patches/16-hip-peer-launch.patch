@@ -1,0 +1,23 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -6106,6 +6106,20 @@
+     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
+     bool dispatch_next = chain;
+ #if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
++#if defined(STRATA_VERIFY_HGL)
++    // A split can return through dispatch_next without reaching the ordinary
++    // finish() below. Join the host launch (not the GPU) after servicing the
++    // doorbells and before publishing the peer event. Otherwise the RAII
++    // emergency release poisons the next window even after a successful run.
++    if (launch_o && (chain || peer_event_requested_)) {
++        const cudaError_t submitted = launch_o->finish();
++        if (submitted != cudaSuccess) {
++            err = std::string("verify: peer launch: ") + cudaGetErrorString(submitted);
++            return false;
++        }
++        launch_o.reset();  // the serial fallback must not finish it twice
++    }
++#endif
+     // Record only after servicing all host requests of the source window. The
+     // usual stage graph writes its payload (no polling kernel on the receiver).
+     // Stage 1 prepares the actual window in run(), including tree/KV hooks. Its
