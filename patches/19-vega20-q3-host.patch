@@ -1,0 +1,66 @@
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -124,6 +124,7 @@
+       option(STRATA_VEGA20_PACKED_K "Use lane-local Q3_K/Q5_0/Q5_1 integer decode on gfx906" OFF)
+       if(STRATA_VEGA20_PACKED_K)
+         set_property(SOURCE src/kernels/cuda/iq_kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_K=1)
++        set_property(SOURCE src/quant/x86/dot_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_K=1)
+       endif()
+       option(STRATA_VEGA20_PACKED_IQ "Use lane-local IQ2/IQ3 integer decode on gfx906" OFF)
+       if(STRATA_VEGA20_PACKED_IQ)
+--- a/engine/src/quant/x86/dot_avx2.cpp
++++ b/engine/src/quant/x86/dot_avx2.cpp
+@@ -424,6 +424,41 @@
+     *s = d2_::tree8(acc);
+ }
+ 
++#if defined(STRATA_VEGA20_PACKED_K) && defined(STRATA_VEGA20_HIP) && defined(__linux__)
++// Q3_K x Q8_K: shift all four high scale planes at once. Keep the two
++// unsigned multiplies: moving a sign onto an activation would lose -128.
++void dot_q3_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
++    const auto *x = static_cast<const block_q3_K*>(vx);
++    const auto *y = static_cast<const block_q8_K*>(vy);
++    __m256 acc = _mm256_setzero_ps();
++    for (int i = 0; i < n / QK_K; ++i) {
++        const auto* sc = x[i].scales;
++        const __m128i l = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(sc));
++        const __m128i lo = _mm_and_si128(_mm_unpacklo_epi64(l, _mm_srli_epi16(l,4)), _mm_set1_epi8(15));
++        const __m128i h = _mm_set1_epi32((int)d2_::ld32(sc+8));
++        const __m128i hi = _mm_and_si128(_mm_srlv_epi32(h,_mm_setr_epi32(0,2,4,6)),_mm_set1_epi8(3));
++        const __m128i scales = _mm_sub_epi8(_mm_or_si128(lo, _mm_slli_epi16(hi,4)), _mm_set1_epi8(32));
++        const __m256i a = _mm256_cvtepi8_epi16(scales);
++        const __m256i b = d2_::ld256(x[i].hmask);
++        __m256i even = _mm256_setzero_si256(), odd = _mm256_setzero_si256();
++        D2_UNROLL8
++        for (int g = 0; g < 8; ++g) {
++            const __m256i q = d2_::ld256(x[i].qs + (g / 4) * 32);
++            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(y[i].qs + g*32));
++            const __m256i low = _mm256_and_si256(_mm256_srli_epi16(q,(g%4)*2),_mm256_set1_epi8(3));
++            const __m256i top = g<=2 ? _mm256_slli_epi16(b,2-g) : _mm256_srli_epi16(b,g-2);
++            const __m256i high = _mm256_andnot_si256(top, _mm256_set1_epi8(4));
++            const __m256i pairs = _mm256_sub_epi16(_mm256_maddubs_epi16(low,v),_mm256_maddubs_epi16(high,v));
++            const __m256i rep = g<4 ? _mm256_permute2x128_si256(a,a,0x00) : _mm256_permute2x128_si256(a,a,0x11);
++            const __m256i t = _mm256_madd_epi16(pairs,_mm256_shuffle_epi8(rep,get_scale_shuffle_q3k(g%4)));
++            if (g&1) odd = _mm256_add_epi32(odd,t); else even = _mm256_add_epi32(even,t);
++        }
++        acc = d2_::acc_step(acc, y[i].d*h2f(x[i].d), _mm256_add_epi32(even,odd));
++    }
++    *s = d2_::tree8(acc);
++}
++#endif
++
+ }  // namespace avx2
+ 
+ namespace {
+@@ -442,7 +477,11 @@
+     ENTRY(MXFP4, Q8_0, mxfp4_q8_0),
+     ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
+     ENTRY(Q2_K, Q8_K, q2_K_q8_K),
++#if defined(STRATA_VEGA20_PACKED_K) && defined(STRATA_VEGA20_HIP) && defined(__linux__)
++    ENTRY_OPT(Q3_K, Q8_K, q3_K_q8_K),
++#else
+     ENTRY(Q3_K, Q8_K, q3_K_q8_K),
++#endif
+     ENTRY_OPT(Q4_K, Q8_K, q4_K_q8_K),
+     ENTRY_OPT(Q5_K, Q8_K, q5_K_q8_K),
+     ENTRY_OPT(Q6_K, Q8_K, q6_K_q8_K),

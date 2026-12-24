@@ -1,0 +1,84 @@
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -125,6 +125,9 @@
+       if(STRATA_VEGA20_PACKED_K)
+         set_property(SOURCE src/kernels/cuda/iq_kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_K=1)
+         set_property(SOURCE src/quant/x86/dot_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_K=1)
++        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
++          set_property(SOURCE src/kernels/cpu/native_expert.cpp APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_K=1)
++        endif()
+       endif()
+       option(STRATA_VEGA20_PACKED_IQ "Use lane-local IQ2/IQ3 integer decode on gfx906" OFF)
+       if(STRATA_VEGA20_PACKED_IQ)
+--- a/engine/src/quant/x86/dot_avx2.cpp
++++ b/engine/src/quant/x86/dot_avx2.cpp
+@@ -21,6 +21,7 @@
+ // blocks' integer parts overlap in the out-of-order core.
+ // Compiled with AVX2 + FMA + F16C only (no EVEX / ZMM instruction), MSVC-compatible intrinsics only.
+ #include "tier_common.hpp"
++#include <cmath>
+ 
+ #include "../generic.hpp"
+ #include "../registry.hpp"
+@@ -457,6 +458,7 @@
+     }
+     *s = d2_::tree8(acc);
+ }
++#include "vega20_batch.inc"
+ #endif
+ 
+ }  // namespace avx2
+--- a/engine/src/kernels/cpu/native_expert.cpp
++++ b/engine/src/kernels/cpu/native_expert.cpp
+@@ -31,10 +31,29 @@
+ #include <string>
+ #include <vector>
+ 
++#if defined(STRATA_VEGA20_PACKED_K) && defined(STRATA_OWN_CPU_QUANT) && defined(STRATA_VEGA20_HIP) && defined(__linux__) && defined(__x86_64__)
++#define STRATA_VEGA20_BATCH_AVAILABLE 1
++namespace strata::quant::avx2 {
++bool vega20_q3_gu(const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int);
++bool vega20_q50_down(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
++}
++#endif
++
+ namespace strata::kernels::cpu {
+ namespace {
+ 
+ using namespace pq;   // Tr, traits(), row_size_of(), blck_size_of(), flavour_*(), layer_init(), kTQ8_0 ... (pool_quant.hpp)
++
++#if defined(STRATA_VEGA20_BATCH_AVAILABLE)
++bool vega20_grouped(int nt, const NativeFmt& f) {
++    if (nt < 1 || nt > 4 || f.tail_off || f.had_block || f.n_embd != 2560 || f.n_ff != 640) return false;
++    static const bool enabled = [] {
++        const char* flag = std::getenv("STRATA_VEGA20_EXPERT_BATCH");
++        return flag && std::strcmp(flag, "1") == 0 && cpu_avx2_ok() && flavour_avx2();
++    }();
++    return enabled;
++}
++#endif
+ 
+ // Do the trellis rows take Strata's own kernels (tq_cpu.hpp)?  Always, unless STRATA_NO_TQ_KERNELS=1 asks for ggml-cpu's
+ // vec_dot AND this ggml has the type (the agentionai fork; an upstream ggml does not, and must never be asked about it).
+@@ -821,6 +840,10 @@
+         iq128_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+         return;
+     }
++#if defined(STRATA_VEGA20_BATCH_AVAILABLE)
++    if (nt >= 2 && f.gu_type == 11 && f.gu_act == kTQ8_K && vega20_grouped(nt, f) &&
++        strata::quant::avx2::vega20_q3_gu(blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1)) return;
++#endif
+     const int n = (int) f.n_embd;
+     // NVFP4: the per-expert global scales from the blob's tail (1 and 1 otherwise). s_down goes on the down output:
+     // folded into up it left the hidden near 1e-5, whose Q8_0 block scale is an FP16 subnormal (expert error 2-12%)
+@@ -972,6 +995,10 @@
+         iq128_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+         return;
+     }
++#if defined(STRATA_VEGA20_BATCH_AVAILABLE)
++    if (f.d_type == kTQ5_0 && f.d_act == kTQ8_0 && vega20_grouped(nt, f) &&
++        strata::quant::avx2::vega20_q50_down(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1)) return;
++#endif
+     const int n = (int) f.n_ff;
+     float sd = 1.f;                                   // NVFP4: the expert's s_down (see native_gu_rows)
+     if (f.tail_off) std::memcpy(&sd, blob + f.tail_off + 2 * sizeof(float), sizeof sd);

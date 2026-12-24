@@ -25,7 +25,8 @@ cmake -G Ninja -S "$src/engine" -B "$out" \
   -DCMAKE_HIP_ARCHITECTURES=gfx906 -DGPU_TARGETS=gfx906 -DCMAKE_HIP_COMPILER="$hp/llvm/bin/clang++" -DCMAKE_HIP_COMPILER_ROCM_ROOT="$hp" \
   "-DCMAKE_PREFIX_PATH=$hp;$hp/lib/rocm_sysdeps" "-DCMAKE_HIP_FLAGS=--rocm-path=$hp --rocm-device-lib-path=$bitcode" \
   -DSTRATA_PARITY_PROMPT_ATTN=ON -DSTRATA_PORTABLE=ON \
-  -DSTRATA_VEGA20_PACKED_IQ="${VEGA20_PACKED_IQ:-OFF}" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_SKIP_RPATH=ON
+  -DSTRATA_VEGA20_PACKED_IQ="${VEGA20_PACKED_IQ:-OFF}" -DSTRATA_VEGA20_PACKED_K="${VEGA20_PACKED_K:-OFF}" \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_SKIP_RPATH=ON
 mapfile -t targets < "$root/tools/engine-targets"
 if [[ ${CONFIG_ONLY:-0} == 1 ]];then exit 0;fi
 cmake --build "$out" --parallel "${JOBS:-8}" --target "${targets[@]}"

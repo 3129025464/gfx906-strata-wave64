@@ -1,0 +1,12 @@
+--- a/terminal/strata_cli/launch/settings.py
++++ b/terminal/strata_cli/launch/settings.py
+@@ -228,6 +228,9 @@
+             "--short-read", "--spec-min-p", "STRATA_ADAPT_MID", "STRATA_ATTN_LANECELL",
+             "STRATA_FUSE_HITS", "STRATA_FUSE_WAIT", "STRATA_MMVF_ROWS",
+             "STRATA_MTP_2TIER_VOCAB", "STRATA_MTP_HIP_PRIO",
++            "--expert-profile", "--layer-split", "STRATA_VEGA20_ADAPT_WORKER",
++            "STRATA_VEGA20_BOUND_FRESH", "STRATA_VEGA20_BACK_FIRST",
++            "STRATA_VEGA20_EXPERT_BATCH", "STRATA_QFUSE_HC",
+         }
+         self.extra = {k: v for k, v in self.extra.items() if k not in overrides}
+         self.tuned_preset = self.tuned_at = None

@@ -88,6 +88,11 @@ def main():
                         'qa-high: strict High; qa: 20 direct; qa-low: mixed + direct + low; qa-default/off/verify: strict 20 + 12, '
                         'using server defaults, explicit thinking off or low effort respectively')
     p.add_argument('--port', type=int, default=8080)
+    p.add_argument('--expect-model', metavar='ID',
+                   help='abort before sending prompts if a different model is served')
+    p.add_argument('--min-sample', type=float, metavar='TOK_PER_S',
+                   help='fail high/release if even one timed request falls below this rate')
+    p.add_argument('--timings', action='store_true', help='print per-request numeric metrics without text')
     p.add_argument('--fingerprint', action='store_true',
                    help='print SHA-256 of visible UTF-8 answers for mixed; require full-length samples')
     p.add_argument('--min-decode', type=float, metavar='TOK_PER_S',
@@ -106,6 +111,9 @@ def main():
             p.error('--min-decode must be positive and finite')
         if args.workload not in ('high', 'release'):
             args.fingerprint = True
+    if args.min_sample is not None:
+        if args.workload not in ('high', 'release') or not math.isfinite(args.min_sample) or args.min_sample <= 0:
+            p.error('--min-sample requires high or release and a positive finite rate')
     if args.expect_sha256 is not None:
         if not re.fullmatch('[0-9a-f]{64}', args.expect_sha256):
             p.error('--expect-sha256 requires a 64-digit hexadecimal digest')
@@ -134,13 +142,16 @@ def main():
 
     initial = call('metrics')['engine']
     print('model:', initial['model'], 'max_context:', initial['max_context'], 'workload:', args.workload)
+    if args.expect_model and initial['model'] != args.expect_model:
+        raise SystemExit('Unexpected active model; aborted')
 
     if args.workload == 'release':
         # Pinned Flash-Next tokenizer: compare the server default with an explicit High
         # request. A client override must not mask a lower server setting in acceptance.
-        if (initial['model'] != 'qwen3.8-flash-next-iq3_s' or initial['max_context'] != 262144
+        expected = args.expect_model or 'qwen3.8-flash-next-iq3_s'
+        if (initial['model'] != expected or initial['max_context'] != 262144
                 or not initial.get('images') or initial.get('drafting') != 'mtp'):
-            raise SystemExit('Expected the 256K IQ3_S MTP preset with images')
+            raise SystemExit(f'Expected the 256K {expected} MTP preset with images')
         probe = dict(model=initial['model'], max_tokens=1024, messages=[dict(role='user', content=
                      'What is the remainder when 999 is divided by 17? Return only the integer.')])
         counts = [call('v1/messages/count_tokens', dict(probe, **fields))['input_tokens']
@@ -179,6 +190,7 @@ def main():
                                  or row.get('reasoning_recoveries')
                                  or result['usage'].get('completion_tokens') != row['output_tokens']):
             raise SystemExit('Missing reasoning, retry or token count mismatch at High; aborted')
+        row['_start_monotonic_s'] = t
         return row, elapsed, choice
 
     reason, effort = STRICT_MODES.get(timed, (True, 'high') if timed == 'high' else (False, None))
@@ -226,6 +238,7 @@ def main():
     first = []
     digest = hashlib.sha256()
     total = decode_ms = wall = 0
+    rates = []
     for i, limit in enumerate(WORKLOADS[timed]):
         row, elapsed, choice = run(PROMPTS[i % len(PROMPTS)], limit, timed in ('thinking', 'high'), effort)
         n, ms = row['output_tokens'], row['decode_ms']
@@ -233,6 +246,11 @@ def main():
             raise SystemExit('Incomplete High timing sample; require exactly 160 generated tokens')
         if not math.isfinite(ms) or ms <= 0:
             raise SystemExit('Invalid decode time; aborted')
+        if args.timings:
+            sample = {key: row.get(key) for key in ('prompt_tokens', 'prompt_ms', 'output_tokens',
+                                                     'decode_ms', 'first_engine_token_s')}
+            sample.update(case=i + 1, wall_s=elapsed, start_s=row['_start_monotonic_s'])
+            print('SAMPLE ' + json.dumps(sample, allow_nan=False), flush=True)
         if row.get('first_engine_token_s') is not None:
             first.append(row['first_engine_token_s'])
         if args.fingerprint:
@@ -244,6 +262,7 @@ def main():
             digest.update(encoded)
         total += n
         decode_ms += ms
+        rates.append(n * 1000 / ms)
         wall += elapsed
         print(f'{i + 1}: {n}/{limit} generated tokens, {ms:.1f} ms, {n * 1000 / ms:.2f} decode tok/s', flush=True)
     if args.fingerprint:
@@ -253,6 +272,10 @@ def main():
     # Do not compare a rounded display value or the arithmetic mean of prompt rates.
     rate = total * 1000 / decode_ms
     print(f'{total} tokens; {rate:.3f} decode tok/s; {total / wall:.2f} end-to-end tok/s')
+    print(f'Decode range {min(rates):.3f}..{max(rates):.3f} tok/s; '
+          f'{sum(r >= 60 for r in rates)}/{len(rates)} samples at least 60 tok/s')
+    if args.min_sample is not None and min(rates) < args.min_sample:
+        failures.append(f'slowest sample {min(rates):.8g} below {args.min_sample:g} tok/s')
     if args.workload == 'release':
         strict_qa()
     if args.workload == 'qa-low':

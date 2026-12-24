@@ -2,6 +2,7 @@
 import argparse
 import csv
 import math
+import runpy
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -118,11 +119,48 @@ def q8(compact=False):
                  972 if compact else 501, out, 612 if compact else 1160)
 
 
+def dual(compact=False):
+    """Render the same weighted metrics used to check the three-arm release."""
+    report = runpy.run_path(str(ROOT / 'tools/dual-report.py'))
+    with (ROOT / 'docs/dual-q3-k-m.csv').open(encoding='ascii', newline='') as f:
+        rows = [{k: v if k == 'boot' else float(v) for k, v in r.items()}
+                for r in csv.DictReader(f)]
+    data = next(report['summarize'](rows))
+    names = [('A', '原引擎', '#637b94'), ('B', '末卡优先', '#3569b3'),
+             ('C', '末卡优先 + 草稿预算', '#007969')]
+    axes = [('解码 ↑', 'decode', 'tok/s', 70, 2), ('端到端 ↑', 'e2e', 'tok/s', 70, 2),
+            ('卡 1 等待 ↓', 'wait1_ms', 'ms', 1000, 1)]
+    out = []
+    for j, (title, key, unit, limit, precision) in enumerate(axes):
+        x = 250 if compact else 265 + j * 295
+        top = j * 220 if compact else 0
+        width = 265 if compact else 173
+        end = x + width + 84
+        out += [label(x, top + 44, title, 23), label(end, top + 44, unit, 20, MUTED, 'end')]
+        if compact or j == 0:
+            out += [label(22, top + 44, 'Q3_K_M · High', 23), rect(22, top + 62, 578 if compact else 1116, 2, '#cedbe8')]
+        for i, (arm, name, color) in enumerate(names):
+            val = data[arm][key]
+            if not 0 <= val <= limit:
+                raise ValueError('rescale dual chart: ' + key)
+            y = top + 80 + 46 * i
+            if compact or j == 0:
+                out.append(label(22, y + 21, f'{arm}  {name}', 20, color))
+            out += [rect(x, y, width, 25, '#dfe8f1', 5),
+                    rect(x, y, round(width * val / limit, 2), 25, color, 5),
+                    label(end, y + 21, f'{val:.{precision}f}', 21, color, 'end')]
+    if not compact:
+        out.append(label(22, 251, '每组 36 条 × 160 token   ·   速度按总耗时计算   ·   等待为单请求平均验证间隔，不是硬件空闲', 20, MUTED))
+    return chart('Q3_K_M · 双卡 High 三组对照', '三轮交替，每轮各两次六条提示。卡 1 等待指仅卡 0 验证在途的时间。',
+                 670 if compact else 278, out, 624 if compact else 1160)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='fail on out-of-date or missing SVGs')
     args = parser.parse_args()
-    for name, content in [('high.svg', high()), ('high-compact.svg', high(True)),
+    for name, content in [('dual.svg', dual()), ('dual-compact.svg', dual(True)),
+                          ('high.svg', high()), ('high-compact.svg', high(True)),
                           ('q8.svg', q8()), ('q8-compact.svg', q8(True))]:
         path = ASSETS / name
         if args.check:

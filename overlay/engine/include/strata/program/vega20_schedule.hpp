@@ -23,6 +23,26 @@ constexpr const char* blocked(const Split& s, const char* stage0) {
 constexpr bool odd_peer(bool enabled, bool first_peer, int stages, int windows) {
     return enabled && first_peer && stages == 2 && windows == 2;
 }
+// Fresh eager MTP only: A consumes up to width-1 draft IDs. B needs
+// its bonus guess and at most width-1 more. A suffix lookup supplies
+// its own continuation; a forced chain has a different bound.
+constexpr int fresh_outputs(int width, int cap) {
+    return width >= 2 && width <= cap / 2 ? width + (width - 1) : cap;
+}
+// An extra *verified* row, never a speculative commit. Only an explicitly
+// lower floor can admit one; weak successors must not grow a second row.
+constexpr int draft_rows(int ordinary, float first, float floor, bool fresh, float path) {
+    if (ordinary < 2 || !(floor > 0.0f && floor < 0.90f)) return ordinary;
+    if (!(first >= floor)) return 1;
+    if (first >= 0.90f) return ordinary;
+    return fresh || path >= 0.65f ? 2 : 1;
+}
+// A wider speculative front is more likely to outlast the real back.
+// Preserve upstream gating; never turn a rejected prediction into a launch.
+constexpr bool worth_front(int real_rows, int guess_rows, float path) {
+    if (guess_rows <= real_rows) return true;
+    return path >= (guess_rows - real_rows >= 2 ? 0.48f : 0.36f);
+}
 // The speculative successor is possible only if every draft in A agrees
 // with the verifier and its last output equals the first input of B.
 constexpr bool possible_successor(int rows, const std::int32_t* inputs,

@@ -1,5 +1,5 @@
-// Offline check only: Flash-Next, native v3 index, all experts in the specified
-// GGUF shard. Never linked into the server. Writes only FP32 results to a pipe.
+// Offline check only: Flash-Next native v3/v4 index and adjacent GGUF shards.
+// Never linked into the server. Writes only FP32 results to a pipe.
 #include "strata/kernels/iq_kernels.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -8,7 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -38,15 +40,57 @@ template<class T> struct Gpu {
     void copy(const T* src) { ck(hipMemcpy(p, src, size, hipMemcpyHostToDevice)); }
 };
 
-void run_layer(std::ifstream& weights, uint64_t file_size, const std::string& row, int layer,
+struct Shard {
+    std::ifstream file;
+    uint64_t size;
+    explicit Shard(const std::filesystem::path& path) : file(path, std::ios::binary | std::ios::ate) {
+        if (!file || file.tellg() < 4) fail("missing or empty shard");
+        size = file.tellg();
+        file.seekg(0);
+        char magic[4];
+        if (!file.read(magic, 4) || std::memcmp(magic, "GGUF", 4)) fail("expected GGUF");
+    }
+};
+struct Shards {
+    std::filesystem::path first;
+    std::map<std::string, Shard> files;
+    Shard& get(const std::string& id) {
+        auto it = files.find(id);
+        if (it != files.end()) return it->second;
+        auto path = first;
+        if (!id.empty()) {
+            const std::filesystem::path name(id);
+            if (name.has_parent_path() || name.extension() != ".gguf") fail("invalid shard name");
+            path = first.parent_path()/name;
+            if (std::filesystem::is_symlink(path) || !std::filesystem::is_regular_file(path))
+                fail("expected adjacent regular shard");
+        }
+        return files.try_emplace(id, path).first->second;
+    }
+};
+void run_layer(Shards& shards, bool v4, const std::string& row, int layer,
                uint64_t& packed, std::mt19937& rng) {
     std::istringstream parse(row);
     int idx, gu, down;
     uint64_t offset, bytes, gate, up, d;
-    std::string extra;
-    if (!(parse >> idx >> gu >> down >> offset >> bytes >> gate >> up >> d) || (parse >> extra) ||
+    std::string role, extra;
+    if (!(parse >> idx >> gu >> down >> offset >> bytes >> gate >> up >> d) ||
         idx != layer || offset != packed || gu < 0 || gu > 255 || down < 0 || down > 255 ||
-        !k::native_expert_supported(gu, down, H, FF)) fail("unsupported or inconsistent v3 index");
+        !k::native_expert_supported(gu, down, H, FF)) fail("unsupported or inconsistent expert index");
+    if ((parse >> role) && (parse >> extra)) fail("unexpected shard column");
+    std::string gn=role, un=role, dn=role;
+    auto a=role.find(',');
+    if (a != std::string::npos) {
+        auto b=role.find(',',a+1);
+        if (!v4 || b == std::string::npos || role.find(',',b+1) != std::string::npos)
+            fail("expected gate,up,down shard list in v4");
+        gn=role.substr(0,a);
+        un=role.substr(a+1,b-a-1);
+        dn=role.substr(b+1);
+    }
+    auto& gs=shards.get(gn);
+    auto& us=shards.get(un);
+    auto& ds=shards.get(dn);
     const auto layout = k::native_expert_layout(gu, down, H, FF);
     if (!bytes || bytes > (8u << 20) || layout.bytes != bytes || !layout.up_off ||
         layout.down_off != layout.up_off * 2 || layout.down_off >= bytes || layout.tail_off ||
@@ -73,15 +117,16 @@ void run_layer(std::ifstream& weights, uint64_t file_size, const std::string& ro
     std::iota(indices.begin(), indices.end(), 0);
     dst.copy(indices.data());
     for (int g0 = 0; g0 < experts; g0 += batch) {
-        auto read = [&](uint64_t base, size_t pos, size_t n) {
-            if (base > file_size || n * experts > file_size - base) fail("weight offset outside shard");
+        auto read = [&](Shard& shard, uint64_t base, size_t pos, size_t n) {
+            if (base > shard.size || n * experts > shard.size - base) fail("weight offset outside shard");
+            auto& weights = shard.file;
             weights.seekg(base + g0 * n);
             if (!weights.read(reinterpret_cast<char*>(temp.data()), n * batch)) fail("short weight read");
             for (int g = 0; g < batch; ++g) std::memcpy(host.data() + bytes * g + pos, temp.data() + n * g, n);
         };
-        read(d, layout.down_off, bytes - layout.down_off);
-        read(gate, 0, layout.up_off);
-        read(up, layout.up_off, layout.up_off);
+        read(ds, d, layout.down_off, bytes - layout.down_off);
+        read(gs, gate, 0, layout.up_off);
+        read(us, up, layout.up_off, layout.up_off);
         blobs.copy(host.data());
         for (int width : {1, cols}) {
             for (int g = 0; g <= batch; ++g) starts[g] = g * width;
@@ -110,14 +155,12 @@ void run_layer(std::ifstream& weights, uint64_t file_size, const std::string& ro
 int main(int argc, char** argv) {
     if (argc != 3 || isatty(STDOUT_FILENO)) fail("usage: expert-check INDEX GGUF | sha256sum (use pipefail)");
     std::ifstream index(argv[1]);
-    std::ifstream weights(argv[2], std::ios::binary | std::ios::ate);
+    Shards shards{argv[2], {}};
     std::string row;
-    if (!weights || weights.tellg() <= 0 || !std::getline(index, row) ||
-        row.find("# strata native experts v3:") != 0 || row.find("n_expert 512,") == std::string::npos) fail("expected single-shard v3 index");
-    const uint64_t file_size = weights.tellg();
-    char magic[4];
-    weights.seekg(0);
-    if (!weights.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0) fail("expected GGUF");
+    if (!std::getline(index, row) || row.find("n_expert 512,") == std::string::npos) fail("expected 512 experts");
+    const bool v4=row.starts_with("# strata native experts v4:");
+    if (!v4 && !row.starts_with("# strata native experts v3:")) fail("expected v3/v4 index");
+    shards.get("");
     ck(hipSetDevice(0));
     k::native_expert_set_mode(8, 0);
     k::native_expert_set_expdec(0);
@@ -125,7 +168,7 @@ int main(int argc, char** argv) {
     uint64_t packed = 0;
     for (int i = 0; i < layers; ++i) {
         if (!std::getline(index, row)) fail("missing layer");
-        run_layer(weights, file_size, row, i, packed, rng);
+        run_layer(shards, v4, row, i, packed, rng);
     }
     if ((index >> row) || index.bad() || std::fflush(stdout)) fail("unexpected tail or I/O error");
     std::fprintf(stderr, "Verified %d experts, %llu weight bytes; compare both output digests.\n",

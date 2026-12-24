@@ -24,4 +24,9 @@ for pair in 18,20 18,42 21,20 21,42 22,20 22,42 23,20; do
   result=$("$engine" --expert-support "$pair,2560,640") || { echo "Missing expert pair $pair" >&2; exit 1; }
   [[ $result == supported ]] || exit 1
 done
-echo 'PASS: two entry points, 6 + 7 expert layout checks. Actual weights not tested by this check.'
+# Actual gate/up and down layouts in the current three-shard Q3_K_M pack.
+for pair in 11,6 11,7; do
+  result=$("$engine" --expert-support "$pair,2560,640") || { echo "Missing expert pair $pair" >&2; exit 1; }
+  [[ $result == supported ]] || exit 1
+done
+echo 'PASS: two entry points, 6 + 7 + 2 expert layout checks. Actual weights not tested by this check.'

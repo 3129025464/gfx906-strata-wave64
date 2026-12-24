@@ -1,0 +1,32 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -55,4 +55,7 @@
+ #include "strata/program/adaptive_range.hpp"
+ #if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)
+ #include "strata/program/vega20_schedule.hpp"
++#if defined(__linux__)
++#include "strata/program/vega20_adapt_worker.hpp"
++#endif
+ #endif
+@@ -28556,5 +28559,9 @@
+                 // asynchronous tier's steps instead, its copies queued here at each card's gaps (a_pl_idle, a_gap)
+-                std::thread pl_adapt_thr;
+                 std::atomic<bool> pl_adapt_done{true};
+                 bool pl_adapt_ok = true;
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                strata::vega20::AdaptWorker pl_adapt_thr(vega_mtp && mtp_first && strata::vega20::reuse_adapt_worker());
++#else
++                std::thread pl_adapt_thr;
++#endif
+                 // an error ends the engine, as the serial loop's do: every GPU wait is released first (#267), so no
+@@ -28708,6 +28715,10 @@
+                         auto usnap = snapshot_usage();
+                         pl_adapt_done = false;
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                        pl_adapt_thr.start([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
++#else
+                         pl_adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); pl_adapt_ok = adapt(u); pl_adapt_done = true; });
++#endif
+                     }
+                     return true;
+                 };

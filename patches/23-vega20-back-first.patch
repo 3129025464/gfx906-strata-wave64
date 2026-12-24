@@ -1,0 +1,140 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -28595,6 +28595,15 @@
+                 // residency table synchronously. Don't stop servicing a front graph
+                 // still waiting for the host, including when the last card won the race.
+                 const bool pump_before_verdict = vega_mtp && mtp_first;
++                bool back_first = false;
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                static const bool dual_sched = [] {
++                    const char* v = std::getenv("STRATA_VEGA20_BACK_FIRST");
++                    return v && v[0] == '1' && v[1] == 0;
++                }();
++                back_first = dual_sched && pump_before_verdict && pl_nf == 1 && !lazy && !ajob && !force_miss;
++                const bool budget_rows = back_first && S_mtp == 3 && req_spec_min_p > 0.0 && req_spec_min_p < 0.90;
++#endif
+                 bool reject_front = false;
+                 auto pump0 = [&](PW& w) -> bool {   // w's front stage in flight
+                     if (!w.fl) return true;
+@@ -28614,13 +28623,25 @@
+                     return err.empty();
+                 };
+                 // the serial loop's window size over the chain's outputs from index `from` (`avail` of them)
+-                auto t_rule = [&](const float* pr, int from, int avail) {
++                auto t_rule = [&](const float* pr, int from, int avail, float path = 1.0f) {
+                     int T = S_mtp;
+                     if (req_spec_min_p > 0.0) {
+                         T = 1;
+                         while (T < S_mtp && from + T - 1 < avail && pr[from + T - 1] >= (float) req_spec_min_p) ++T;
+                     }
+-                    return std::max(1, std::min(T, 1 + avail - from));
++                    T = std::max(1, std::min(T, 1 + avail - from));
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                    if (budget_rows && T > 1) {
++                        const int before = T;
++                        if (T == 3 && pr[from + 1] < 0.90f) T = 2;
++                        T = strata::program::vega20::draft_rows(T, pr[from], (float) req_spec_min_p, from == 0, path);
++                        if (T != before) tre("TC", A.seq, before, T);
++                        if (T > 1 && pr[from] < 0.90f) tre("TR", A.seq, from == 0, T);
++                    }
++#else
++                    (void) path;
++#endif
++                    return T;
+                 };
+                 // B from the chain's outputs: its row 0 is the guess at index `base`, its drafts follow
+                 auto make_b = [&](const int32_t* oc, const float* op, int base, int avail, float pa) {
+@@ -28629,7 +28650,7 @@
+                     B.seq = A.seq + 1;
+                     B.p = A.p + A.T;
+                     B.tok[0] = oc[base];
+-                    B.T = t_rule(op, base + 1, avail);
++                    B.T = t_rule(op, base + 1, avail, pa * op[base]);
+                     for (int i = 1; i < B.T; ++i) {
+                         B.tok[i] = oc[base + i];
+                         B.prob[i - 1] = op[base + i];
+@@ -28637,6 +28658,12 @@
+                     B.p_on = pa * op[base];
+                     B.row = cal_row(B.p_on, false);
+                     B.go = gate_pass(B.p_on, false);
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                    if (back_first && B.go && !strata::program::vega20::worth_front(A.T, B.T, B.p_on)) {
++                        tre("WG", A.seq, A.T, B.T);
++                        B.go = false;
++                    }
++#endif
+                     if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                     B.ready = true;
+                     B.made = true;
+@@ -28782,6 +28809,17 @@
+                 int64_t cal_n[10] = {}, cal_on[10] = {};   // per p_on decile: windows scored, on the path
+                 double last_verdict = 0.0;
+                 int64_t pl_disagree = 0, pl_late = 0;
++                auto launch_back = [&]() -> bool {
++                    if (A.finished && !A.s1) {
++                        if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
++                        if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
++                        if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return false;
++                        A.s1 = true;
++                        tre("L1", A.seq, A.T);
++                    }
++                    return true;
++                };
++
+                 static const bool pl_prestage = [] {   // STRATA_PIPELINE_PRESTAGE=0: B staged at its launch
+                     const char* v = pipe_dbg_env("STRATA_PIPELINE_PRESTAGE");
+                     return v == nullptr || std::atoi(v) != 0;
+@@ -28810,7 +28848,7 @@
+                         }
+                     }
+                     // ---- every window in flight served
+-                    if ((doomed && !pump0(D)) || !pump0(A) || !pump0(B)) return die(err);
++                    if ((doomed && !pump0(D)) || !pump0(A) || (!back_first && !pump0(B))) return die(err);
+                     if (A.s1 && !A.s1_done) {
+                         strata::core::Verifier& v = V1(A);
+                         if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
+@@ -28829,6 +28867,15 @@
+                             A.s1_done = true;
+                             tre("F1", A.seq, A.T);
+                         } else if (!err.empty()) return die(err);
++                    }
++                    // Give the known back window the first CPU service slot. If it has
++                    // disproved B, skip only the remaining work of that doomed front.
++                    if (back_first && B.fl) {
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                        if (A.s1_done) reject_front = !strata::program::vega20::possible_successor(
++                            A.T, A.tok, outp.data(), B.tok[0]);
++#endif
++                        if (!pump0(B)) return die(err);
+                     }
+                     if (drive.d.failed) return die(drive.d.fail ? drive.d.fail : "the expert pool failed");
+                     // ---- a wrong speculative window has stopped (it is launched on no further stage once doomed):
+@@ -29001,6 +29048,12 @@
+                         const char* v = pipe_dbg_env("STRATA_PIPELINE_SPEC_DEPTH");
+                         return v ? std::max(1, std::atoi(v)) : 1 << 20;
+                     }();
++                    // Prioritize the validated front output on card 1 over card 0's
++                    // speculative commit/snapshot/launch. Keep the existing undo protocol.
++                    if (back_first && A.finished && !A.s1) {
++                        if (!launch_back()) return die(err);
++                        tre("BP", A.seq, A.T, B.ready ? B.T : 0);
++                    }
+                     if (B.ready && !B.fl && B.fr < pl_nf && B.fr < pl_spec_depth && A.fr > B.fr && !doomed) {
+                         const int st = B.fr;
+                         if (st > 0 || (B.go && B.p + B.T <= o.max_context)) {
+@@ -29037,14 +29090,7 @@
+                             ++pl_gate;
+                         }
+                     }
+-                    // ---- the last stage: A, once every front stage is done
+-                    if (A.finished && !A.s1) {
+-                        if (chain_kind == 1 && !B.ready) ++pl_late;   // stage 0 idles until the chain has B
+-                        if (ajob) a_gap(1);   // --adapt-async: stage 1 is idle until this launch
+-                        if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
+-                        A.s1 = true;
+-                        tre("L1", A.seq, A.T);
+-                    }
++                    if (!back_first && !launch_back()) return die(err);
+                     // ---- A's verdict
+                     if (!A.s1_done) continue;
+ #if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP)

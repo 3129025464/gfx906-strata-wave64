@@ -1,0 +1,17 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -29230,4 +29230,14 @@
+                             chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
++#if defined(STRATA_VEGA20_HIP) && defined(STRATA_USE_HIP) && defined(__linux__)
++                            static const bool bound_fresh = [] {
++                                const char* v = std::getenv("STRATA_VEGA20_BOUND_FRESH");
++                                return v && v[0] == '1' && v[1] == 0;
++                            }();
++                            if (pump_before_verdict && !lazy && bound_fresh) {
++                                chain_n = strata::program::vega20::fresh_outputs(S_mtp, chain_n);
++                                tre("CF", A.seq, S_mtp, chain_n);
++                            }
++#endif
+                             // A fresh chain shares GPU 0 with the verifier. Submit the
+                             // first two steps together, then demand the rest as needed.
+                             if (pump_before_verdict && lazy && req_spec_min_p > 0.0)

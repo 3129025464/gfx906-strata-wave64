@@ -57,6 +57,17 @@ class SwitchTest(unittest.TestCase):
         self.pick('qwen', 'IQ3_XXS')
         self.check_reset()
 
+    def test_dual_profile_is_model_specific(self):
+        self.s.extra.update({'--expert-profile': '/data/q3-profile.bin', '--layer-split': '23',
+                             'STRATA_VEGA20_ADAPT_WORKER': '1', 'STRATA_VEGA20_BOUND_FRESH': '1',
+                             'STRATA_VEGA20_BACK_FIRST': '1', 'STRATA_VEGA20_EXPERT_BATCH': '0',
+                             'STRATA_QFUSE_HC': '1', '--spec-min-p': '0.70'})
+        previous = self.s.vega20_model_key()
+        self.assertFalse(self.s.reset_vega20_tuning(previous))
+        self.assertIn('--expert-profile', self.s.extra)
+        self.pick('qwen', 'IQ3_XXS')
+        self.check_reset()
+
     def test_new_family(self):
         self.pick('qwen36','UD-Q4_K_XL')
         self.check_reset()

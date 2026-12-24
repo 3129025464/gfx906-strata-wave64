@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare all v3 Flash-Next expert outputs from separate OFF/ON builds, one GPU at a time."""
+"""Compare v3/v4 Flash-Next expert outputs from separate OFF/ON builds, one GPU at a time."""
 import argparse
 import hashlib
 import os
@@ -37,13 +37,17 @@ def main():
     for name in ('reference', 'packed', 'index', 'shard'):
         parser.add_argument(name, type=Path)
     parser.add_argument('devices', type=int, nargs='+')
+    parser.add_argument('--packed-k', action='store_true', help='compare Q3_K/Q5_0/Q5_1, with PACKED_IQ enabled on both builds')
     args = parser.parse_args()
     if len(set(args.devices)) != len(args.devices) or min(args.devices) < 0:
         parser.error('provide distinct physical GPU ordinals')
     for build, value in [(args.reference, 'OFF'), (args.packed, 'ON')]:
         settings = (build/'CMakeCache.txt').read_text().splitlines()
-        if not any(s.startswith('STRATA_VEGA20_PACKED_IQ:') and s.endswith('=' + value) for s in settings):
-            parser.error(f'{build} must have STRATA_VEGA20_PACKED_IQ={value}')
+        flag = 'STRATA_VEGA20_PACKED_K' if args.packed_k else 'STRATA_VEGA20_PACKED_IQ'
+        if not any(s.startswith(flag + ':') and s.endswith('=' + value) for s in settings):
+            parser.error(f'{build} must have {flag}={value}')
+        if args.packed_k and 'STRATA_VEGA20_PACKED_IQ:BOOL=ON' not in settings:
+            parser.error(f'{build} must have STRATA_VEGA20_PACKED_IQ=ON')
     if (args.reference/'expert-check').read_bytes() == (args.packed/'expert-check').read_bytes():
         parser.error('expected different compiled expert kernels')
     expected = None

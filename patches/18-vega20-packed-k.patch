@@ -1,0 +1,247 @@
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -121,6 +121,10 @@
+       src/kernels/hip/hip_unsloth_wmma.cu
+       src/kernels/hip/hip_unsloth_dp4a.cu)
+     if(STRATA_VEGA20_HIP)
++      option(STRATA_VEGA20_PACKED_K "Use lane-local Q3_K/Q5_0/Q5_1 integer decode on gfx906" OFF)
++      if(STRATA_VEGA20_PACKED_K)
++        set_property(SOURCE src/kernels/cuda/iq_kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_K=1)
++      endif()
+       option(STRATA_VEGA20_PACKED_IQ "Use lane-local IQ2/IQ3 integer decode on gfx906" OFF)
+       if(STRATA_VEGA20_PACKED_IQ)
+         set_property(SOURCE src/kernels/cuda/iq_kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS STRATA_VEGA20_PACKED_IQ=1)
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -572,6 +572,34 @@
+ // 11-05): the original sum does not see the activations' rounding, which the experts' SwiGLU outputs (not zero-mean)
+ // make large: the whole-expert error with Q5_0 down was 2.1e-2 .. 3.1e-2 against 1.2e-2 for every other down type, and the
+ // GPU now agrees with the CPU path (UD-IQ4_XS, UD-Q3_K_XL).  Result: d5 * d8 * (sumi - 16 * sumu).
++#if defined(STRATA_VEGA20_PACKED_K) && defined(STRATA_VEGA20_HIP) && defined(__gfx906__)
++// Four adjacent qh bits become one bit in each byte. Each partial product has
++// width four and the shifts are seven apart, so no carries overlap. Complement
++// the fifth bit and extend it to 0xf0: (lo | (hi << 4)) - 16 as signed bytes.
++__device__ __forceinline__ int vega20_q5_center(uint32_t lo, uint32_t hi) {
++    const uint32_t signs = (((~hi) & 15u) * 0x00204081u) & 0x01010101u;
++    return static_cast<int>((lo & 0x0f0f0f0fu) | (signs * 240u));
++}
++// hm has one independent 0/1 in each byte. Negative Q3_K codes are -4..-1.
++__device__ __forceinline__ int vega20_q3_center(uint32_t lo, uint32_t hm) {
++    return static_cast<int>(lo | ((hm ^ 0x01010101u) * 252u));
++}
++// Scale pairs are contiguous and 2-byte aligned even on odd 110-byte blocks.
++// Load both pairs without divergent indexing; consume the same six bits per scale.
++__device__ __forceinline__ void vega20_q3_scales(const uint8_t* s, int iqs, int& a, int& b) {
++    uint16_t lo, hi;
++    __builtin_memcpy(&lo, s + 2 * (iqs & 3), 2);
++    __builtin_memcpy(&hi, s + 8 + 2 * (iqs & 1), 2);
++    const unsigned low = lo >> (iqs & 4);
++    const unsigned high = hi >> (iqs & 6);
++    const unsigned pair = (low & 0x0f0fu) | ((high & 0x0303u) << 4);
++    a = static_cast<int>(pair & 63u) - 32;
++    b = static_cast<int>((pair >> 8) & 63u) - 32;
++}
++#define STRATA_VEGA20_K_DIRECT 1
++#else
++#define STRATA_VEGA20_K_DIRECT 0
++#endif
+ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+     const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
+@@ -581,6 +609,12 @@
+         const int vl = get_int_b2(bq5_0->qs, iqs + i);
+         const int vh = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
+         const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
++#if STRATA_VEGA20_K_DIRECT
++        // The two integer dots already include -16*sum(u); sumu stays zero.
++        // Keep the FP32 scale product and all subsequent reductions unchanged.
++        sumi = ggml_cuda_dp4a(vega20_q5_center(vl, vh), u0, sumi);
++        sumi = ggml_cuda_dp4a(vega20_q5_center(uint32_t(vl) >> 4, uint32_t(vh) >> 16), u1, sumi);
++#else
+         int vi0 = (vl >> 0) & 0x0F0F0F0F;
+         vi0 |= (vh << 4) & 0x00000010;
+         vi0 |= (vh << 11) & 0x00001000;
+@@ -594,11 +628,30 @@
+         vi1 |= (vh << 9) & 0x10000000;
+         sumi = ggml_cuda_dp4a(vi1, u1, sumi);
+         sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
++#endif
+     }
+     const float d5 = __half2float(bq5_0->d);
+     const float d8 = __low2float(bq8_1->ds);
+     return d5 * d8 * (float) (sumi - 16 * sumu);
+ }
++#if STRATA_VEGA20_K_DIRECT
++__device__ __forceinline__ float vega20_q50_mac(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
++                                                   const int& kbx, const int& iqs, float acc) {
++    const block_q5_0* bq5_0 = (const block_q5_0*) vbq + kbx;
++    int sumi = 0;
++#pragma unroll
++    for (int i = 0; i < VDR_Q5_0; ++i) {
++        const int vl = get_int_b2(bq5_0->qs, iqs + i);
++        const int vh = get_int_b2(bq5_0->qh, 0) >> (4 * (iqs + i));
++        const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_0);
++        sumi = ggml_cuda_dp4a(vega20_q5_center(vl, vh), u0, sumi);
++        sumi = ggml_cuda_dp4a(vega20_q5_center(uint32_t(vl) >> 4, uint32_t(vh) >> 16), u1, sumi);
++    }
++    const float scale = __half2float(bq5_0->d) * __low2float(bq8_1->ds);
++    return __builtin_fmaf(scale, (float) sumi, acc);
++}
++#endif
++
+ // Q4_0 (plain llama-quantize Q4_0 files, e.g. bartowski's: gate/up and most down projections): the codes are centred
+ // (q - 8 as signed bytes) before the dot, the exact integer form ggml-cpu's q4_0 x q8_0 dot uses, rather than
+ // llama.cpp's CUDA chain (uncentred codes minus 8 x the q8_1 block's float sum `ds.y`).  On a real Q4_0 expert
+@@ -650,6 +703,16 @@
+         const int vl = get_int_b4(bq5_1->qs, iqs + i);
+         const int vh = get_int_b4(bq5_1->qh, 0) >> (4 * (iqs + i));
+         const int u0 = get_int_b4(bq8_1->qs, iqs + i), u1 = get_int_b4(bq8_1->qs, iqs + i + QI5_1);
++#if STRATA_VEGA20_K_DIRECT
++        // Q5_1 has a separate minimum; expand the high bit without subtracting
++        // 16, and preserve the original integer sum and float operations.
++        const uint32_t hi = static_cast<uint32_t>(vh);
++        const uint32_t lo = static_cast<uint32_t>(vl);
++        const int vi0 = int((lo & 0x0f0f0f0fu) | (((hi & 15u) * 0x02040810u) & 0x10101010u));
++        const int vi1 = int(((lo >> 4) & 0x0f0f0f0fu) | ((((hi >> 16) & 15u) * 0x02040810u) & 0x10101010u));
++        sumi = ggml_cuda_dp4a(vi0, u0, sumi);
++        sumi = ggml_cuda_dp4a(vi1, u1, sumi);
++#else
+         int vi0 = (vl >> 0) & 0x0F0F0F0F;
+         vi0 |= (vh << 4) & 0x00000010;
+         vi0 |= (vh << 11) & 0x00001000;
+@@ -662,6 +725,7 @@
+         vi1 |= (vh << 2) & 0x00100000;
+         vi1 |= (vh << 9) & 0x10000000;
+         sumi = ggml_cuda_dp4a(vi1, u1, sumi);
++#endif
+         sumu = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, sumu));
+     }
+     const float2 dm5 = __half22float2(bq5_1->dm);
+@@ -742,6 +806,7 @@
+     return d8 * (dm.x * (float) sumi - dm.y * (float) sumu);
+ }
+ // Q3_K (ggml type 11, 110 B / 256 values): 8 calls of 32 values (iqs in 0..7 = two 16-value sub-blocks with 6-bit signed scales).
++#if !STRATA_VEGA20_K_DIRECT
+ __device__ __forceinline__ int q3_k_scale_at(const uint8_t* __restrict__ scales, int is) {
+     const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
+                    is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
+@@ -749,6 +814,7 @@
+                              ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
+     return us - 32;
+ }
++#endif
+ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                    const int& kbx, const int& iqs) {
+     const block_q3_K* b = (const block_q3_K*) vbq + kbx;
+@@ -760,15 +826,28 @@
+     for (int k = 0; k < 4; ++k) {
+         const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+         const uint32_t hm0 = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
++#if STRATA_VEGA20_K_DIRECT
++        const int w0 = vega20_q3_center(ql0, hm0);
++#else
+         const int w0 = __vsub4((int) (ql0 | (hm0 << 2)), 0x04040404);
++#endif
+         sumi0 = ggml_cuda_dp4a(w0, u[k], sumi0);
+         const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
+         const uint32_t hm1 = ((uint32_t) get_int_b2(b->hmask, k + 4) >> iqs) & 0x01010101u;
++#if STRATA_VEGA20_K_DIRECT
++        const int w1 = vega20_q3_center(ql1, hm1);
++#else
+         const int w1 = __vsub4((int) (ql1 | (hm1 << 2)), 0x04040404);
++#endif
+         sumi1 = ggml_cuda_dp4a(w1, u[k + 4], sumi1);
+     }
++#if STRATA_VEGA20_K_DIRECT
++    int s0, s1;
++    vega20_q3_scales(b->scales, iqs, s0, s1);
++#else
+     const int s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
+     const int s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
++#endif
+     return __half2float(b->d) * __low2float(bq8_1[iqs].ds) * (float) (sumi0 * s0 + sumi1 * s1);
+ }
+ // Unaligned-safe FP32 load for NVFP4 expert tail scales {s_gate, s_up, s_down, 0} on mixed (gu_type, d_type) blobs.
+@@ -1850,14 +1929,31 @@
+         const int n = iqs >> 2, j = iqs & 3, shift = 2 * j;
+         const uint8_t* q = b->qs + 32 * n;
+         W r;
++#if STRATA_VEGA20_K_DIRECT
++        // Read two byte-aligned 32-byte spans without aliasing uint16_t.
++        // Do not overread the 110-byte block at a shard or page boundary.
++        uint32_t l[8], h[8];
++        __builtin_memcpy(l, q, sizeof(l));
++        __builtin_memcpy(h, b->hmask, sizeof(h));
++#endif
+ #pragma unroll
+         for (int k = 0; k < 8; ++k) {
++#if STRATA_VEGA20_K_DIRECT
++            const uint32_t ql = (l[k] >> shift) & 0x03030303u;
++            const uint32_t hm = (h[k] >> iqs) & 0x01010101u;
++            r.w[k] = vega20_q3_center(ql, hm);
++#else
+             const uint32_t ql = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+             const uint32_t hm = ((uint32_t) get_int_b2(b->hmask, k) >> iqs) & 0x01010101u;
+             r.w[k] = __vsub4((int) (ql | (hm << 2)), 0x04040404);
+-        }
++#endif
++        }
++#if STRATA_VEGA20_K_DIRECT
++        vega20_q3_scales(b->scales, iqs, r.s0, r.s1);
++#else
+         r.s0 = q3_k_scale_at(b->scales, 2 * iqs + 0);
+         r.s1 = q3_k_scale_at(b->scales, 2 * iqs + 1);
++#endif
+         r.d = __half2float(b->d);
+         return r;
+     }
+@@ -2812,6 +2908,36 @@
+                                                           const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                           float* __restrict__ out) {
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++#if STRATA_VEGA20_K_DIRECT
++    if constexpr (TD == 6) {
++        // The 40 dots are reduced as ((0 + 32) + 16), ..., (15 + 31),
++        // then an unchanged 16-lane reduction. No new rounding tree.
++        if (L.n_ff == 640) {
++            using F = Fmt<TD>;
++            static_assert(F::ipb == 2 && F::qk == 32);
++            const int r = blockIdx.x * 16 + (threadIdx.x >> 4);
++            const int t = lane & 15;
++            if (r >= L.n_embd) return;
++            const size_t off = L.down_off + (size_t) r * L.d_row;
++            for (int g = blockIdx.y; g < *n_groups; g += gridDim.y) {
++                if (grp_start[g] >= grp_start[g + 1]) continue;
++                const uint8_t* w = (const uint8_t*) grp_ptr[g] + off;
++                for (int e = grp_start[g]; e < grp_start[g + 1]; ++e) {
++                    const block_q8_1* x = hq + (size_t) e * 20;
++                    const int i = t >> 1, j = (t & 1) * F::step;
++                    // The reference's loop contracts the within-lane MAC only.
++                    // Keep the k=16..31 product rounded before the first XOR step.
++                    float lo = vega20_q50_mac(w, x + i, i, j, 0.0f);
++                    const float hi = vega20_q50_mac(w, x + i + 8, i + 8, j, 0.0f);
++                    if (t < 8) lo = vega20_q50_mac(w, x + i + 16, i + 16, j, lo);
++                    const float sum = subwarp_sum<16>(__fadd_rn(lo, hi));
++                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = sum;
++                }
++            }
++            return;
++        }
++    }
++#endif
+     const int r = blockIdx.x * 8 + warp;
+     if (r >= L.n_embd) return;
+     const size_t off = L.down_off + (size_t) r * L.d_row;
+@@ -9634,7 +9760,11 @@
+     }
+     if (g_exp_phase == 1) return;
+     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
+-    const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
++    const int d_rows =
++#if defined(STRATA_VEGA20_PACKED_K) && defined(STRATA_VEGA20_HIP)
++        (L.n_ff == 640 && L.d_type == 6) ? 16 :
++#endif
++        (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
+     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
+ #if STRATA_DOWN_WS_BUILT

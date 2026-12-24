@@ -47,7 +47,11 @@ def prepare(out, archive=None):
                      '10-vega20-packed-iq.patch', '11-hip-status.patch',
                      '12-gfx906-diagnostics.patch', '13-qsa-fp64.patch',
                      '14-hip-mapped-alias.patch', '15-hip-peer-path.patch',
-                     '16-hip-peer-launch.patch', '17-vega20-pipeline.patch']:
+                     '16-hip-peer-launch.patch', '17-vega20-pipeline.patch',
+                     '18-vega20-packed-k.patch', '19-vega20-q3-host.patch',
+                     '20-vega20-expert-batch.patch',
+                     '21-vega20-adapt-worker.patch', '22-vega20-fresh-chain.patch',
+                     '23-vega20-back-first.patch']:
             patch = ROOT/'patches'/name
             subprocess.run(['git','-c','core.autocrlf=false','apply','--check',patch],cwd=work,env=env,check=True)
             subprocess.run(['git','-c','core.autocrlf=false','apply',patch],cwd=work,env=env,check=True)

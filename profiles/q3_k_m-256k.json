@@ -1,0 +1,55 @@
+{
+  "preset": {
+    "name": "Q3_K_M 256K",
+    "family": "unsloth",
+    "model": "UD-Q4_K_XL",
+    "context": 262144,
+    "gpus": [
+      0,
+      1
+    ],
+    "vision": "gpu",
+    "drafting": "mtp",
+    "tune": "skip",
+    "extra": {
+      "--layer-split": "23",
+      "--pcie-frac": "0",
+      "--short-read": "192",
+      "--spec": "3",
+      "--spec-min-p": "0.70",
+      "HIP_MEM_POOL_USE_VM": "0",
+      "STRATA_ADAPT_MID": "1",
+      "STRATA_AMD_COMMUNITY_TUNING": "0",
+      "STRATA_ATTN_LANECELL": "1",
+      "STRATA_EXP_MODE": "8",
+      "STRATA_FUSE_HITS": "1",
+      "STRATA_FUSE_WAIT": "1",
+      "STRATA_GDN_SPLIT": "1",
+      "STRATA_HEAD_MIX_MULTI": "1",
+      "STRATA_LFUSE": "1",
+      "STRATA_MMVF_ROWS": "1",
+      "STRATA_MTP_2TIER_VOCAB": "1",
+      "STRATA_MTP_HIP_PRIO": "1",
+      "STRATA_P2P_HANDOFF": "1",
+      "STRATA_PLE_BATCH": "1",
+      "STRATA_PREFILL_PIPE": "1024",
+      "STRATA_PREFILL_PIPE_FLOOR": "1536",
+      "STRATA_QFUSE": "1",
+      "STRATA_QFUSE_HC": "1",
+      "STRATA_REPEATABLE": "1",
+      "STRATA_SPLIT_OVERLAP": "1",
+      "STRATA_TSUM": "1",
+      "STRATA_VEGA20_ADAPT_WORKER": "1",
+      "STRATA_VEGA20_BACK_FIRST": "1",
+      "STRATA_VEGA20_BOUND_FRESH": "1",
+      "STRATA_VEGA20_MTP_PIPE": "1",
+      "STRATA_VEGA20_W64": "1"
+    },
+    "custom_label": "Q3_K_M",
+    "model_id": "qwen3.8-flash-next-q3_k_m"
+  },
+  "run_config": {
+    "reasoning_effort": "high"
+  },
+  "note": "Reference only, not an importable model descriptor. The model field is the layout template, not the weights. For the measured Q3_K_M configuration, generate a separate local table using tools/q3-cache-plan.py and add its absolute path as --expert-profile to this preset only. Do not overwrite Terminal's shared table."
+}

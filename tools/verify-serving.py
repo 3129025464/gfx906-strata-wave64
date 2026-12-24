@@ -24,6 +24,8 @@ def png(color):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--port', type=int, default=8080)
+    p.add_argument('--expect-model', help='reject a different model before sending prompts')
+    p.add_argument('--timings', action='store_true', help='print per-request numeric metrics without text')
     p.add_argument('--long', action='store_true', help='also cross the 32K resident KV boundary')
     p.add_argument('--near-limit', action='store_true', help='also check near the 256K context cap (long, exclusive run)')
     args = p.parse_args()
@@ -53,6 +55,8 @@ def main():
 
     request('v1/models', auth=False)
     engine = request('metrics')['engine']
+    if args.expect_model and engine['model'] != args.expect_model:
+        raise SystemExit('Unexpected active model')
     if not engine['images'] or engine['max_context'] != 262144:
         raise SystemExit('Expected 256K and image support')
 
@@ -68,6 +72,17 @@ def main():
         elapsed = time.monotonic() - start
         time.sleep(.25)
         n = r['usage']['prompt_tokens']
+        if args.timings:
+            previous = {x['id'] for x in before['requests']}
+            rows = [x for x in request('metrics')['requests'] if x['id'] not in previous]
+            if (len(rows) != 1 or rows[0]['prompt_tokens'] != n or rows[0]['reused']
+                    or rows[0].get('reasoning_recoveries')
+                    or rows[0]['output_tokens'] != r['usage']['completion_tokens']):
+                raise SystemExit(f'{label}: ambiguous request, prompt reuse, retry or token mismatch')
+            sample = {key: rows[0].get(key) for key in ('prompt_tokens', 'prompt_ms', 'output_tokens',
+                                                         'decode_ms', 'first_engine_token_s')}
+            sample.update(case=label, wall_s=elapsed, start_s=start)
+            print('SAMPLE ' + json.dumps(sample, allow_nan=False), flush=True)
         choice = r['choices'][0]
         if choice.get('finish_reason') != 'stop' or not (choice['message'].get('reasoning_content') or '').strip():
             raise SystemExit(f'{label}: missing reasoning or incomplete High answer')

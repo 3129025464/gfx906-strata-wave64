@@ -93,6 +93,9 @@ def main():
                   STRATA_VEGA20_HIP='ON', STRATA_VEGA20_PACKED_IQ='ON')
     for key, expected in wanted.items():
         require(settings.get(key) == expected, 'unexpected build setting: ' + key)
+    if 'STRATA_VEGA20_PACKED_K' in settings:
+        require(settings['STRATA_VEGA20_PACKED_K'] in ('ON', 'OFF'), 'bad PACKED_K value')
+        wanted['STRATA_VEGA20_PACKED_K'] = settings['STRATA_VEGA20_PACKED_K']
     count, digest = tree_digest(a.source / 'engine')
     require(count > 0, 'no engine sources')
     cfg = ''.join(f'{k}={v}\n' for k, v in sorted(wanted.items()))
